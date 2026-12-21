@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory · Explorer</title>
+<style nonce="@nonce@">
+* { box-sizing:border-box }
+:root { --ink:#192c49; --blue:#284bd0; --muted:#546781; --line:#d6dfea; --paper:#fff; --tab:#ffe17f }
+body { margin:0; color:var(--ink); background:#e9eef6; font:16px/1.5 system-ui,sans-serif }
+button,input { font:inherit; color:inherit }
+button { cursor:pointer; border:0; background:none; padding:0 }
+:focus-visible { outline:3px solid var(--blue); outline-offset:-3px }
+header,main { width:min(1200px,93%); margin:auto }
+header { display:flex; align-items:center; gap:12px; padding:28px 0; font-size:23px; letter-spacing:-.8px }
+header span { margin-left:auto; color:var(--muted); font-size:14px; letter-spacing:0 }
+main { display:grid; grid-template-columns: minmax(270px,32%) 1fr; gap:4%; height:calc(100dvh - 144px) }
+aside,article { min-width:0; display:flex; flex-direction:column }
+aside { padding-top:14px; min-height:0 }
+input { width:100%; min-height:46px; background:#fff; border:1px solid #becbde; border-radius:10px; padding:0 16px }
+nav { display:flex; gap:14px; padding:18px 0; align-items:baseline }
+nav button { color:var(--muted); font-weight:550; padding:4px; font-size:14px }
+nav [aria-pressed=true] { color:var(--blue); box-shadow:inset 0 -2px var(--blue) }
+#count { margin-left:auto; color:var(--muted); font-size:13px }
+#list { overflow:auto; padding-right:6px }
+#list button { display:block; text-align:left; width:100%; padding:14px 16px; border-radius:9px; font-weight:640; overflow-wrap:anywhere }
+#list small { display:block; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:14px; font-weight:400; opacity:.82 }
+#list button:hover { background:#dae3f3 }
+#list [aria-current=true],#list [aria-current=true]:hover { color:white; background:var(--blue); outline-color:white }
+article { padding-top:6px; min-height:0 }
+#tab { align-self:flex-start; margin-left:6%; padding:6px 26px; background:var(--tab); border-radius:10px 10px 0 0; font-size:14px; font-weight:650 }
+#sheet { display:flex; flex:1; min-height:0; flex-direction:column; background:var(--paper); border-radius:12px; box-shadow:0 3px 2px #20386314, 0 8px white, 0 10px 1px #20386319, 0 14px white, 0 18px 30px #23375315 }
+h1 { font:650 clamp(22px,3vw,36px)/1.18 system-ui; letter-spacing:-1px; margin:0; padding:6%; overflow-wrap:anywhere; border-bottom:2px solid #b4c7ed }
+#body { flex:1; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; padding:32px 6%; font:18px/32px ui-monospace,Menlo,monospace; background:repeating-linear-gradient(transparent 0 31px,#e6ecf5 31px 32px); background-attachment:local }
+footer { display:flex; justify-content:space-between; align-items:center; gap:10px; border-top:1px solid var(--line); padding:14px 6%; color:var(--muted); font-size:13px }
+#copy { color:var(--blue); font-weight:650; padding:6px 8px }
+@media (max-width:720px) {
+ header { padding:16px 0; font-size:20px } header span { font-size:12px }
+ main { display:flex; flex-direction:column; height:auto; gap:18px; padding-bottom:40px }
+ aside { padding:0 } nav { padding:8px 0 } #list { max-height:24dvh }
+ #list button { padding:9px 14px } #body { min-height:220px; font-size:15px } h1 { font-size:22px }
+}
+</style>
+<header>
+  <svg width="40" height="36" viewBox="0 0 40 36" aria-hidden="true"><rect x="3" y="4" width="32" height="24" rx="4" fill="#284bd0" transform="rotate(-10 19 16)"/><rect x="5" y="10" width="32" height="23" rx="4" fill="#ffe17f" stroke="#192c49" stroke-width="2"/><path d="M11 17h18M11 22h12" stroke="#192c49" stroke-width="2"/></svg>
+  <strong>Memory</strong><span>Local snapshot · Read only</span>
+</header>
+<main>
+  <aside>
+    <input type="search" id="search" placeholder="Search notes…" aria-label="Search notes" autocomplete="off" spellcheck="false">
+    <nav aria-label="Filter by scope"><span id="count" aria-live="polite"></span></nav>
+    <div id="list"></div>
+  </aside>
+  <article>
+    <div id="tab"></div>
+    <div id="sheet">
+      <h1 id="title"></h1><p id="body" tabindex="0"></p>
+      <footer><span id="updated"></span><button id="copy">Copy note</button></footer>
+    </div>
+  </article>
+</main>
+<script type="application/json" id="data">@data@</script>
+<script nonce="@nonce@">
+const get = id => document.getElementById(id);
+const spaces = JSON.parse(get('data').textContent);
+const notes = Object.entries(spaces).flatMap(([scope,items]) => items.map(item => ({...item,scope})));
+notes.sort((a,b) => b.updated.localeCompare(a.updated));
+let filter = 'All';
+
+// Text nodes only: a Markdown note cannot inject HTML, requests or scripts.
+function select(note, row) {
+  document.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  row?.setAttribute('aria-current','true');
+  get('tab').textContent = note?.scope ?? filter;
+  get('title').textContent = note?.slug ?? (notes.length ? 'No matching notes' : 'No notes yet');
+  get('body').textContent = note?.body ?? (notes.length ? 'Try another phrase or scope.' : 'Save your first note in the CLI, then run memory explore again.');
+  get('body').scrollTop = 0;
+  get('updated').textContent = note ? `Updated ${note.updated} UTC` : '';
+  get('copy').hidden = !note;
+  get('copy').textContent = 'Copy note';
+}
+function render() {
+  for (const button of document.querySelectorAll('nav button')) button.setAttribute('aria-pressed',button.textContent === filter);
+  const query = get('search').value.toLowerCase().trim();
+  const matches = notes.filter(n => (filter === 'All' || filter === n.scope) && `${n.slug} ${n.body}`.toLowerCase().includes(query));
+  get('count').textContent = matches.length;
+  const list = get('list');
+  list.replaceChildren();
+  for (const note of matches) {
+    const row = document.createElement('button');
+    row.textContent = note.slug;
+    const preview = document.createElement('small');
+    preview.textContent = note.body.split('\n',1)[0].slice(0,160);
+    row.append(preview);
+    row.onclick = () => select(note,row);
+    list.append(row);
+  }
+  select(matches[0],list.firstChild);
+}
+for (const name of ['All',...Object.keys(spaces)]) {
+  const button = document.createElement('button');
+  button.textContent = name;
+  button.onclick = () => { filter = name; render(); };
+  get('count').before(button);
+}
+get('search').oninput = render;
+get('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(get('body').textContent); get('copy').textContent = 'Copied'; }
+  catch { get('copy').textContent = 'Copy unavailable'; }
+};
+render();
+</script>
+</html>

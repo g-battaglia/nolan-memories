@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "memory-mcp-cli"
+dynamic = ["version"]
+description = "Local, shared memory for AI coding agents"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+
+[project.urls]
+Source = "https://github.com/g-battaglia/memory-mcp"
+
+[tool.maturin]
+bindings = "bin"

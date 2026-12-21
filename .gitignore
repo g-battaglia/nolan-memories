@@ -1,0 +1,21 @@
+# Public repository: track only source, metadata and synthetic tests.
+/*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/pyproject.toml
+!/LICENSE
+!/README.md
+!/SKILL.md
+!/src/
+!/tests/
+!/.github/
+/src/*
+!/src/*.rs
+!/src/explorer.html
+/tests/*
+!/tests/*.rs
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
