@@ -18,8 +18,7 @@ function project(t) {
     rmSync(home, { recursive: true, force: true });
   });
   const cli = (...args) => execFileSync('nolan', args, { cwd: home, encoding: 'utf8' });
-  cli('trust');
-  cli('link', 'sample');
+  // Permission is set once. Neither host needs a trust/link sequence per project.
   cli('access', 'project', 'read-write');
   cli('access', 'global', 'read');
   return { home, cli };
@@ -98,15 +97,17 @@ test('Pi: tool lifecycle, transient prefix, plan/review, menu and live revocatio
   await assert.rejects(write({ ...save, id: 'wrong-project' }));
   await events.before_agent_start({}, ctx);
   assert.deepEqual(active, ['read']);
-  cli('link', 'sample');
+  cli('link');
   cli('suspend');
   assert.deepEqual((await events.context_with_system(projected, ctx)).messages, original.messages);
-  assert.equal(status, 'Mem G:OFF* P:OFF*');
+  assert.equal(status, 'Mem G:OFF P:OFF');
   cli('resume');
   await events.before_agent_start({}, ctx);
   const menu = ['Browse project', 'release: Keep $(example) literal.'];
   const notices = [];
+  const screens = [];
   ctx.ui.select = async (_, choices) => {
+    screens.push(choices);
     const choice = menu.shift();
     if (choice) assert.ok(choices.includes(choice));
     return choice;
@@ -114,6 +115,14 @@ test('Pi: tool lifecycle, transient prefix, plan/review, menu and live revocatio
   ctx.ui.notify = message => notices.push(message);
   await commands.memory.handler('', ctx);
   assert.deepEqual(notices, [save.text]);
+  assert.deepEqual(screens[0], ['Disable global', 'Disable project', 'Browse global', 'Browse project']);
+  menu.push('Disable project');
+  await commands.memory.handler('', ctx);
+  assert.equal(status, 'Mem G:ON P:OFF');
+  assert.deepEqual(screens.at(-1), ['Disable global', 'Enable project', 'Browse global']);
+  menu.push('Enable project');
+  await commands.memory.handler('', ctx);
+  assert.equal(status, 'Mem G:ON P:ON');
   await commands.memory.handler('off', ctx);
   assert.equal(status, 'Mem G:OFF P:OFF');
   assert.deepEqual(active, ['read']);

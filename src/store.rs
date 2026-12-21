@@ -106,7 +106,13 @@ pub fn directory(root: &Path, space: &str, create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Serialize CLI writers, recheck permissions after waiting and keep locks outside Git.
+/// Read the selected notebook without creating directories or changing settings.
+pub fn load(root: &Path, access: &Access, scope: Scope) -> Result<Vec<Note>> {
+    let space = access.space(scope, Mode::Read)?;
+    list(&directory(root, space, false)?, scope == Scope::Global)
+}
+
+/// Serialize writers and recheck the selected notebook after waiting.
 pub fn lock(config: &Path, access: &Access) -> Result<File> {
     let file = OpenOptions::new()
         .write(true)
@@ -183,6 +189,61 @@ pub fn global(path: &Path) -> Result<Vec<Note>> {
     Ok(notes)
 }
 
+/// Count topic files in every nonempty project without reading their contents.
+/// A namespace may have notes of its own as well as nested repositories.
+pub fn project_counts(root: &Path) -> Result<BTreeMap<String, usize>> {
+    let mut counts = BTreeMap::new();
+    if root
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        return Ok(counts);
+    }
+    policy::private_dir(root)?;
+    let mut pending = vec![(root.join("projects"), String::new())];
+    while let Some((dir, id)) = pending.pop() {
+        let meta = match dir.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        ensure!(
+            meta.is_dir() && meta.mode() & 0o022 == 0,
+            "unsafe project directory"
+        );
+        let mut count = 0;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                // Match Git's maximum depth (host + 16 components) and safe names.
+                if id.split('/').count() < 17 && policy::valid_component(&name) {
+                    let child = if id.is_empty() {
+                        name
+                    } else {
+                        format!("{id}/{name}")
+                    };
+                    pending.push((entry.path(), child));
+                }
+            } else if kind.is_file()
+                && name != INDEX
+                && name
+                    .strip_suffix(".md")
+                    .is_some_and(|slug| policy::slug(slug).is_ok())
+                && entry.metadata()?.nlink() == 1
+            {
+                count += 1;
+            }
+        }
+        if count > 0 && id.contains('/') {
+            counts.insert(id, count);
+        }
+    }
+    Ok(counts)
+}
+
 /// Direct children only: Git namespaces may contain other projects below this one.
 pub fn list(dir: &Path, global_scope: bool) -> Result<Vec<Note>> {
     let mut notes = Vec::new();
@@ -243,7 +304,8 @@ pub fn edit(
 ) -> Result<()> {
     policy::slug(id)?;
     let global = space == "global";
-    let dir = directory(root, space, true)?;
+    // Failed updates must not create an empty notebook.
+    let dir = directory(root, space, version.is_none())?;
     let old = list(&dir, global)?;
     let current = old
         .iter()
@@ -372,12 +434,10 @@ pub fn context(root: &Path, access: &mut Access) -> Result<String> {
     let mut output = String::new();
     let mut failed = false;
     for scope in [Scope::Global, Scope::Project] {
-        let Ok(space) = access.space(scope, Mode::Read) else {
+        if !access.modes.contains_key(&scope) {
             continue;
-        };
-        let Ok(notes) =
-            directory(root, space, false).and_then(|d| list(&d, scope == Scope::Global))
-        else {
+        }
+        let Ok(notes) = load(root, access, scope) else {
             access.modes.remove(&scope);
             eprintln!("{scope:?} memory unavailable");
             failed = true;

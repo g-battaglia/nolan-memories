@@ -34,24 +34,40 @@ cargo install --locked --git https://github.com/g-battaglia/nolan-memories.git
 
 From a local checkout, use `uv tool install .` or `cargo install --locked --path .` instead. Neither installs agent plugins. Access starts **off**.
 
-From a project you trust:
+**Two switches, shared by all clients.** Use `/memory` in Pi or run:
 
 ```sh
-nolan init                       # Create a separate Git repository in ~/.nolan-memories
-nolan trust                      # Trust this clone or directory
-nolan link                       # Map the project's Git origin to a notebook
-nolan access project read-write  # Enable notes for linked projects
-
-printf '%s\n' 'Run cargo test --locked before release.' | nolan save release
-nolan context                    # Preferences and a compact project index
-nolan read release               # Full text and revision token
+nolan on project   # Decisions for each Git project
+nolan on global    # Personal preferences across projects
+nolan list         # All enabled notebooks and their counts
 ```
 
-No Git remote? Replace `nolan link` with `nolan link my-project`. Reuse a manual ID only when you want to share a notebook. Git worktrees share notes. A new clone needs its own `trust` and `link`, even with the same remote.
+Use `nolan on` or `nolan off` to switch both at once. The first save creates the archive. From any project:
+
+```sh
+nolan list --scope project
+printf '%s\n' 'Run cargo test --locked before release.' | nolan save release
+nolan read release
+```
+
+Clones and worktrees with the same normalized Git `origin` automatically share project notes. Without an origin, Nolan uses a local directory fingerprint. No per-clone setup.
+
+**Use Nolan only in projects you trust.** An origin is a name, not proof of identity. A checkout with a copied URL gets the same project access. When global memory is on, every enabled client can recall those preferences in any directory, unless excluded.
+
+## See what's in your archive
+
+```text
+$ nolan list
+Notes: 8  ·  Global: 2  ·  Project notes: 6  ·  Projects: 2
+    4  github.com/example/api
+    2  manual/docs
+```
+
+`nolan list` (also `nolan overview`) shows counts and project names, never note text. `nolan list --json` returns this inventory; disabled counts are `null`. For note summaries, use `nolan list --scope project` or `nolan list --scope global`, optionally with `--json`. Agent tools still list one scope at a time.
 
 ## Agent plugins
 
-Every [adapter](plugins) provides **automatic context and two callable tools**, not just a prompt. The Rust CLI enforces notebook permissions on every call. It does not expose trust, linking or permission changes as model tools.
+Every [adapter](plugins) provides **automatic context and two callable tools**, not just a prompt. The Rust CLI enforces notebook permissions on every call. The model cannot change the switches through these tools.
 
 | Tool | What the agent can do |
 | --- | --- |
@@ -70,7 +86,7 @@ Install the CLI first. Use a trusted `PATH` and run each installation command fr
 
 Pi listens for plan and review restrictions, including full plan mode. A host that allowlists extensions by path may also block the reader. OpenCode skips child sessions. Codex, Claude Code and Muse use `SessionStart` and `PreToolUse` hooks plus a local `nolan mcp` process over stdio. Hooks must be enabled: they can deny child calls and plan writes **only when the host reports that state**. Host-specific menus and footers are not portable. A skill alone does not enforce these controls.
 
-For other MCP clients, launch `nolan mcp` in the project directory, or `nolan mcp --read-only` to exclude writes. Restart the connection after linking a notebook or enabling new permissions. Revocation applies immediately to new calls, but cannot retract prior context. ChatGPT web and mobile cannot access this local process.
+For other MCP clients, launch `nolan mcp` in the project directory, or `nolan mcp --read-only` to exclude writes. Restart the connection after changing projects or enabling new permissions. Revocation applies immediately to new calls, but cannot retract prior context. ChatGPT web and mobile cannot access this local process.
 
 ## Where your notes live
 
@@ -106,12 +122,12 @@ git commit -m 'Save selected notes'
 git push -u origin main
 ```
 
-On another machine, clone your **private** repository into `~/.nolan-memories` before running `nolan init`. Run `chmod 700 ~/.nolan-memories`, then enable scopes and trust/link each clone locally. Git sync is manual. Removing a note does not erase it from Git history.
+On another machine, clone your **private** repository into `~/.nolan-memories` before saving notes. Run `chmod 700 ~/.nolan-memories` and enable the scopes you want. Matching Git projects pick up the restored notes automatically. Git sync is manual. Removing a note does not erase it from Git history.
 
 ## Permissions, editing and portability
 
-- **Project** is the default scope. Enable personal preferences separately with `nolan access global read-write`. Use `read` for read-only access or `off` to disable either scope. A disabled project never falls back to global notes.
-- `nolan status` shows configured and effective access. `nolan suspend` pauses both scopes; `nolan resume` restores them. `nolan off` clears both permissions without deleting notes. `nolan untrust` removes the current association.
+- **Project** is the default for reading, searching and writing. A disabled project never falls back to global notes. `nolan off project` and `nolan off global` work independently and keep your notes.
+- **ON** allows reading and writing by default. If you previously selected read-only access, it stays read-only across OFF/ON cycles. `nolan status` shows effective switches. Use `nolan status --json` for exact modes and `nolan access global read` to restrict a scope to reading.
 - Private settings: `~/.config/nolan-memories/config.toml` (mode `0600`). To restrict a checkout, put `[memory]` followed by `global = false`, `project = false` or `enabled = false` in `.nolan-memories.toml`. Pi's `.pi/settings.json` memory opt-outs are honored, too.
 
 ```sh

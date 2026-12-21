@@ -13,15 +13,10 @@ use tempfile::TempDir;
 struct Sandbox(TempDir);
 
 impl Sandbox {
-    /// A trusted project without any dependency on network services.
+    /// A named notebook without any dependency on network services.
     fn ready() -> Self {
         let env = Self(tempfile::tempdir().unwrap());
-        for args in [
-            "trust",
-            "link sample",
-            "access project read-write",
-            "access global read-write",
-        ] {
+        for args in ["link sample", "on"] {
             env.ok(args, "");
         }
         env
@@ -98,20 +93,19 @@ fn private_config_in_linked_dotfiles() {
     assert!(!outside.path().join("nolan-memories").exists());
 }
 
-/// No implicit trust, activation, directory creation, or global fallback.
+/// No implicit activation, directory creation, or global fallback.
 #[test]
 fn private_by_default() {
     let env = Sandbox(tempfile::tempdir().unwrap());
     let home = env.0.path();
     assert!(env.ok("context", "").is_empty());
     assert!(!home.join(".nolan-memories").exists());
-    env.ok("access global read-write", "");
     assert!(
         !env.run("save style --scope global", "private")
             .status
             .success()
     );
-    env.ok("trust", "");
+    env.ok("on global", "");
     env.ok("save style --scope global", "private");
     assert!(!env.run("read style", "").status.success());
     assert!(env.ok("context", "").contains("private"));
@@ -156,11 +150,95 @@ fn scoped_search_and_conflicts() {
     env.ok("save style", "New identity");
     assert!(!env.run(&format!("{delete} --yes"), "").status.success());
     env.ok("link unrelated", "");
-    assert!(env.ok("list", "").is_empty());
+    assert_eq!(env.ok("list --scope project", ""), "No notes yet.\n");
     assert!(
         env.ok("read style --scope global", "")
             .contains("Independent")
     );
+}
+
+/// The inventory includes restored notebooks without revealing any note text or changing links.
+#[test]
+fn archive_overview() {
+    let env = Sandbox::ready();
+    env.ok("save preference --scope global", "Private global text");
+    env.ok("save release", "Private project text");
+    let home = env.0.path();
+    let projects = home.join(".nolan-memories/projects");
+    let group = projects.join("example.org/org/team");
+    fs::create_dir_all(group.join("app")).unwrap();
+    fs::write(group.join("decision.md"), "Private decision").unwrap();
+    fs::write(group.join("app/first.md"), "One").unwrap();
+    fs::write(group.join("app/second.md"), "Two").unwrap();
+    fs::write(group.join("app/MEMORY.md"), "Stale index").unwrap();
+    fs::write(group.join(".hidden.md"), "hidden").unwrap();
+    symlink(group.join("app"), group.join("alias")).unwrap();
+    symlink(group.join("decision.md"), group.join("redirect.md")).unwrap();
+    fs::hard_link(group.join("app/second.md"), group.join("duplicate.md")).unwrap();
+    // Neither end of a shared file is a valid notebook entry.
+    let expected = json!({"global":1,"total":4,"project_notes":3,"projects":{
+        "manual/sample":1,"example.org/org/team":1,"example.org/org/team/app":1
+    }});
+    let fresh = home.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    let config = home.join(".config/nolan-memories/config.toml");
+    let before = fs::read(&config).unwrap();
+    let run = |args: &str| {
+        let output = env.command(args).current_dir(&fresh).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&run("overview --json")).unwrap(),
+        expected
+    );
+    let recap = run("overview");
+    assert!(recap.contains("example.org/org/team/app") && !recap.contains("Private"));
+    assert_eq!(run("list"), recap);
+    assert_eq!(
+        env.ok("list", ""),
+        recap,
+        "same inventory from a nonempty project"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&run("list --json")).unwrap(),
+        expected
+    );
+    assert_eq!(run("list --scope project --json"), "[]\n");
+    assert!(run("list --scope global").contains("Private global text"));
+    assert!(!run("context").contains("Private project text"));
+    assert_eq!(fs::read(config).unwrap(), before);
+    fs::remove_file(group.join("duplicate.md")).unwrap();
+    assert!(run("overview").contains("Notes: 5"));
+}
+
+/// Opt-outs apply to metadata as well as scoped reads; disabled is different from empty.
+#[test]
+fn overview_respects_restrictions() {
+    let env = Sandbox::ready();
+    env.ok("save style --scope global", "Preference");
+    env.ok("save build", "Local");
+    let overview = || serde_json::from_str::<Value>(&env.ok("overview --json", "")).unwrap();
+    let settings = env.0.path().join(".nolan-memories.toml");
+    fs::write(&settings, "[memory]\nproject = false\n").unwrap();
+    assert_eq!(
+        overview(),
+        json!({"global":1,"project_notes":null,"projects":null,"total":1})
+    );
+    fs::write(&settings, "[memory]\nglobal = false\n").unwrap();
+    assert_eq!(
+        overview(),
+        json!({"global":null,"project_notes":1,"projects":{"manual/sample":1},"total":1})
+    );
+    fs::remove_file(&settings).unwrap();
+    env.ok("suspend", "");
+    assert!(overview()["total"].is_null());
+    env.ok("resume", "");
+    assert_eq!(overview()["total"], 2);
+    env.ok("untrust", "");
+    assert!(overview()["projects"].is_null());
+    env.ok("off", "");
+    assert!(overview()["global"].is_null());
 }
 
 /// Only one writer can replace a given revision, even across processes.
@@ -204,7 +282,132 @@ fn git(dir: &Path, args: &str) {
     );
 }
 
-/// A remote identifies a space but cannot grant another clone access to it.
+/// No setup writes on list, even outside Git. Only a successful first save creates a notebook.
+#[test]
+fn automatic_project_without_git() {
+    let env = Sandbox(tempfile::tempdir().unwrap());
+    let root = env.0.path();
+    assert!(env.ok("list", "").contains("off"));
+    assert_eq!(env.ok("list --scope project --json", ""), "[]\n");
+    assert!(!root.join(".config").exists());
+    env.ok("access project read", "");
+    assert!(env.ok("list", "").contains("Projects: 0"));
+    assert!(!root.join(".nolan-memories").exists());
+    assert!(!env.run("save one", "blocked").status.success());
+    env.ok("access project read-write", "");
+    assert!(
+        !env.run("save one --if-version stale", "blocked")
+            .status
+            .success()
+    );
+    assert!(!root.join(".nolan-memories").exists());
+    env.ok("save one", "Local note");
+    assert_eq!(env.ok("list --scope project", ""), "one: Local note\n");
+    fs::create_dir(root.join("another")).unwrap();
+    let other = env
+        .command("list --scope project --json")
+        .current_dir(root.join("another"))
+        .output()
+        .unwrap();
+    assert_eq!(other.stdout, b"[]\n");
+    env.ok("untrust", "");
+    assert!(env.ok("context", "").is_empty());
+    assert!(!env.run("save denied", "blocked").status.success());
+    env.ok("trust", "");
+    assert!(env.ok("read one", "").contains("Local note"));
+}
+
+/// Matching origins share restored notes without recording individual clones.
+#[test]
+fn automatic_git_discovery() {
+    let env = Sandbox(tempfile::tempdir().unwrap());
+    let root = env.0.path();
+    for folder in [root.to_owned(), root.join("clone")] {
+        fs::create_dir_all(&folder).unwrap();
+        git(&folder, "init -q");
+        git(
+            &folder,
+            "remote add origin https://example.org/team/project.git",
+        );
+    }
+    env.ok("access project read-write", "");
+    let clone = |args: &str| {
+        env.command(args)
+            .current_dir(root.join("clone"))
+            .output()
+            .unwrap()
+    };
+    let config = root.join(".config/nolan-memories/config.toml");
+    let before = fs::read(&config).unwrap();
+    assert_eq!(clone("list --scope project --json").stdout, b"[]\n");
+    env.ok("save design", "First clone");
+    assert!(
+        root.join(".nolan-memories/projects/example.org/team/project/design.md")
+            .is_file()
+    );
+    assert_eq!(
+        clone("list --scope project").stdout,
+        b"design: First clone\n"
+    );
+    assert!(String::from_utf8_lossy(&clone("context").stdout).contains("First clone"));
+    assert_eq!(fs::read(config).unwrap(), before);
+    fs::write(
+        root.join("clone/.nolan-memories.toml"),
+        "[memory]\nproject=false",
+    )
+    .unwrap();
+    assert!(!clone("read design").status.success());
+    assert!(env.ok("read design", "").contains("First clone"));
+    assert!(!root.join(".nolan-memories/.git/index").exists());
+}
+
+/// CLI and agents share switches without ever upgrading a read-only preference.
+#[test]
+fn switches_preserve_read_only_and_respect_opt_outs() {
+    let env = Sandbox(tempfile::tempdir().unwrap());
+    env.ok("on", "");
+    let context: Value = serde_json::from_str(&env.ok("context --json", "")).unwrap();
+    let command = format!(
+        "tool memory_write --binding {}",
+        context["binding"].as_str().unwrap()
+    );
+    env.ok(
+        &command,
+        r#"{"scope":"global","id":"prefs","action":"save","text":"Private preference"}"#,
+    );
+    env.ok("save release", "Project content");
+    assert!(env.ok("context", "").contains("Private preference"));
+    env.ok("access global read", "");
+    env.ok("off global", "");
+    assert!(!env.ok("context", "").contains("Private preference"));
+    assert!(env.ok("context", "").contains("Project content"));
+    env.ok("on global", "");
+    env.ok("off", "");
+    env.ok("on", "");
+    assert!(env.run("read prefs --scope global", "").status.success());
+    assert!(
+        !env.run("save new --scope global", "blocked")
+            .status
+            .success()
+    );
+    env.ok("save new", "allowed");
+    fs::write(
+        env.0.path().join(".nolan-memories.toml"),
+        "[memory]\nenabled=false\n",
+    )
+    .unwrap();
+    assert!(env.ok("context", "").is_empty());
+    assert!(
+        !env.run(
+            &command,
+            r#"{"scope":"global","id":"other","action":"save","text":"Blocked"}"#
+        )
+        .status
+        .success()
+    );
+}
+
+/// An origin identifies the same notebook in a worktree or another clone.
 #[test]
 fn git_identity_and_opt_outs() {
     let env = Sandbox(tempfile::tempdir().unwrap());
@@ -218,12 +421,10 @@ fn git_identity_and_opt_outs() {
         root,
         "-c user.name=Example -c user.email=test@example.org commit --allow-empty -qm fixture",
     );
-    env.ok("trust", "");
-    env.ok("link", "");
-    env.ok("access project read-write", "");
+    env.ok("on project", "");
     env.ok("save decision", "shared across worktrees");
     let config = fs::read_to_string(root.join(".config/nolan-memories/config.toml")).unwrap();
-    assert!(config.contains("example.org/org/sub/demo") && !config.contains("placeholder"));
+    assert!(!config.contains("example.org") && !config.contains("placeholder"));
     git(
         root,
         "remote set-url origin git@example.org:org/sub/demo.git",
@@ -251,7 +452,7 @@ fn git_identity_and_opt_outs() {
         &root.join("clone"),
         "remote add origin git@example.org:org/sub/demo.git",
     );
-    assert!(read("clone").is_empty());
+    assert_eq!(read("clone"), read("branch"));
     git(
         root,
         "remote set-url origin git@example.org:other/project.git",
@@ -281,10 +482,10 @@ fn portable_import_and_export() {
     )
     .unwrap();
     env.ok("import pi --from pi --dry-run", "");
-    assert!(env.ok("list", "").is_empty());
+    assert_eq!(env.ok("list --scope project --json", ""), "[]\n");
     env.ok("import pi --from pi", "");
     env.ok("import pi --from pi --scope global", "");
-    assert_eq!(env.ok("list", ""), "topic: café\n");
+    assert_eq!(env.ok("list --scope project", ""), "topic: café\n");
     assert!(env.ok("context", "").contains("Clear answers."));
     assert!(env.ok("import pi --from pi", "").contains("New notes: 0"));
     env.ok("export archive.json", "");
@@ -294,7 +495,7 @@ fn portable_import_and_export() {
     fs::write(path.join("topic.md"), "conflict").unwrap();
     fs::write(path.join("new.md"), "other").unwrap();
     assert!(!env.run("import pi --from pi", "").status.success());
-    assert_eq!(env.ok("list", ""), "topic: café\n");
+    assert_eq!(env.ok("list --scope project", ""), "topic: café\n");
     let repo = root.join(".nolan-memories");
     assert_eq!(
         fs::read_to_string(repo.join("global/MEMORY.md")).unwrap(),
@@ -323,7 +524,7 @@ fn reject_unsafe_files_and_oversized_notes() {
             .status
             .success()
     );
-    assert!(env.ok("list --scope global", "").is_empty());
+    assert_eq!(env.ok("list --scope global --json", ""), "[]\n");
     let root = env.0.path();
     fs::create_dir(root.join("input")).unwrap();
     symlink(
@@ -335,7 +536,7 @@ fn reject_unsafe_files_and_oversized_notes() {
     env.ok("save example", "one");
     let path = root.join(".nolan-memories/projects/manual/sample/example.md");
     fs::hard_link(&path, root.join("duplicate")).unwrap();
-    assert!(!env.run("list", "").status.success());
+    assert!(!env.run("list --scope project", "").status.success());
 }
 
 /// Every adapter must agree on the package, version and executable shipped by Cargo.
@@ -491,7 +692,7 @@ fn mcp_read_only() {
     assert_eq!(output.lines().count(), 3);
     assert!(output.contains("memory_read") && !output.contains("memory_write"));
     assert!(output.contains("-32602"));
-    assert!(env.ok("list", "").is_empty());
+    assert_eq!(env.ok("list --scope project --json", ""), "[]\n");
     env.ok("off", "");
     assert!(!env.ok("mcp", input).contains("memory_read"));
 }
@@ -533,7 +734,10 @@ fn local_git_and_manual_edits() {
     assert!(paths.contains("projects/manual/sample/MEMORY.md"));
     let previous = env.version("example");
     fs::write(folder.join("example.md"), "Edited by hand\n").unwrap();
-    assert_eq!(env.ok("list", ""), "example: Edited by hand\n");
+    assert_eq!(
+        env.ok("list --scope project", ""),
+        "example: Edited by hand\n"
+    );
     assert!(
         !env.run(&format!("save example --if-version {previous}"), "stale")
             .status
@@ -541,7 +745,7 @@ fn local_git_and_manual_edits() {
     );
     env.ok("save second", "another");
     assert_eq!(
-        env.ok("list", ""),
+        env.ok("list --scope project", ""),
         fs::read_to_string(folder.join("MEMORY.md")).unwrap()
     );
     assert!(!env.run("explore", "").status.success());
@@ -583,6 +787,7 @@ fn reject_notebook_redirection() {
     env.ok("init", "");
     let root = env.0.path().join(".nolan-memories");
     symlink(env.0.path(), root.join("projects")).unwrap();
+    assert!(!env.run("overview", "").status.success());
     assert!(!env.run("save leak", "blocked").status.success());
     assert!(!env.0.path().join("manual").exists());
     env.ok("save style --scope global", "permitted");

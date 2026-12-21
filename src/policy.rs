@@ -1,6 +1,6 @@
-//! Local permissions. A Git URL suggests a notebook, never grants access to it.
+//! Shared memory switches. Clones with the same normalized Git origin share a notebook.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
@@ -49,15 +49,38 @@ pub struct Config {
     pub suspended: bool,
     /// Unspecified scopes are off.
     pub modes: BTreeMap<Scope, Mode>,
-    /// Trusted fingerprints and optional notebook bindings.
+    /// Remember a disabled scope's previous mode so ON never upgrades read-only access.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub disabled: BTreeMap<Scope, Mode>,
+    /// Previously saved notebook routes, not an authorization list.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub trusted: BTreeMap<String, String>,
+    /// Optional manual project names override automatic discovery.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, String>,
+    /// Honour existing explicit checkout exclusions.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub blocked: BTreeSet<String>,
+}
+
+impl Config {
+    /// Switch one scope on or off without losing a read-only preference.
+    pub fn switch(&mut self, scope: Scope, on: bool) {
+        if on {
+            let previous = self.disabled.remove(&scope).unwrap_or(Mode::ReadWrite);
+            let current = self.modes.entry(scope).or_default();
+            if *current == Mode::Off {
+                *current = previous;
+            }
+        } else if let Some(mode) = self.modes.remove(&scope).filter(|m| *m != Mode::Off) {
+            self.disabled.insert(scope, mode);
+        }
+    }
 }
 
 /// Effective access to the current directory only.
 #[derive(Default, PartialEq, Eq, Serialize)]
 pub struct Access {
-    /// True only after an explicit local trust decision.
-    pub trusted: bool,
     /// Effective permissions, not merely configured preferences.
     pub modes: BTreeMap<Scope, Mode>,
     /// Pin native tool calls to the clone and notebook seen at session start.
@@ -234,6 +257,15 @@ fn git(args: &[&str]) -> Result<String> {
     Ok(output)
 }
 
+/// Accept portable notebook path components without hidden names or terminal escapes.
+pub fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Normalize SSH, SCP and HTTP origins without preserving user information.
 fn remote(raw: &str) -> Option<String> {
     let (authority, path, default_port) = if let Some((scheme, url)) = raw.split_once("://") {
@@ -271,13 +303,9 @@ fn remote(raw: &str) -> Option<String> {
     let path = path.strip_suffix('/').unwrap_or(path);
     let path = path.strip_suffix(".git").unwrap_or(path);
     if !(2..=16).contains(&path.split('/').count())
-        || !path.split('/').all(|part| {
-            (1..=100).contains(&part.len())
-                && part.as_bytes()[0].is_ascii_alphanumeric()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        })
+        || !path
+            .split('/')
+            .all(|part| part.len() <= 100 && valid_component(part))
     {
         return None;
     }
@@ -381,26 +409,31 @@ struct Settings {
     memory: BTreeMap<String, bool>,
 }
 
+/// Use the Git origin for portability. Without one, isolate the checkout by its local identity.
+pub fn notebook_id(key: &str, origin: Option<String>) -> String {
+    origin.unwrap_or_else(|| format!("manual/{key}"))
+}
+
 /// Intersect local opt-outs with private permissions; a checkout cannot enable memory.
 pub fn access(dir: &Path) -> Result<Access> {
     let cfg = config(dir)?;
     if cfg.suspended || cfg.modes.values().all(|m| *m == Mode::Off) {
         return Ok(Access::default());
     }
-    let (key, _) = identity()?;
-    let Some(project) = cfg.trusted.get(&key) else {
+    let (key, origin) = identity()?;
+    if cfg.blocked.contains(&key) {
         return Ok(Access::default());
-    };
+    }
     let mut modes = cfg.modes;
-    if project.is_empty() {
-        modes.remove(&Scope::Project);
-    } else {
+    let linked = cfg
+        .trusted
+        .get(&key)
+        .filter(|id| !id.is_empty())
+        .or_else(|| cfg.projects.get(&key));
+    let project = linked.cloned().unwrap_or_else(|| notebook_id(&key, origin));
+    if linked.is_some() {
         ensure!(
-            project.contains('/')
-                && project.split('/').all(|s| !s.is_empty()
-                    && s.as_bytes()[0].is_ascii_alphanumeric()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))),
+            project.contains('/') && project.split('/').all(valid_component),
             "invalid binding"
         );
     }
@@ -450,9 +483,8 @@ pub fn access(dir: &Path) -> Result<Access> {
     }
     modes.retain(|_, mode| *mode != Mode::Off);
     Ok(Access {
-        trusted: true,
         binding: hex(&Sha256::digest(format!("{key}\0{project}"))),
         modes,
-        project: Some(project.clone()),
+        project: Some(project),
     })
 }

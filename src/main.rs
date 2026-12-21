@@ -49,18 +49,32 @@ struct Key {
 enum Action {
     /// Initialize ~/.nolan-memories as a local Git repository, with no remote.
     Init,
-    /// Show configured and effective permissions, without reading notes.
+    /// Show the two memory switches.
     Status,
-    /// Trust this clone (including linked worktrees) or non-Git directory.
+    /// Enable both scopes or just one. Preserve existing read-only settings.
+    On {
+        /// Omit to enable both global and project memory.
+        scope: Option<Scope>,
+    },
+    /// Disable both scopes or just one, keeping all notes.
+    Off {
+        /// Omit to disable both global and project memory.
+        scope: Option<Scope>,
+    },
+    /// Remove an explicit checkout exclusion.
+    #[command(hide = true)]
     Trust,
-    /// Remove trust and unlink this clone without deleting data.
+    /// Exclude this checkout across clients.
+    #[command(hide = true)]
     Untrust,
-    /// Link to the current origin or a manual notebook.
+    /// Override automatic discovery with a manual notebook, or reset it without an ID.
+    #[command(hide = true)]
     Link {
         /// Use a manual slug instead of a Git origin.
         id: Option<String>,
     },
-    /// Set a personal permission across trusted directories.
+    /// Set a notebook permission once for all clients.
+    #[command(hide = true)]
     Access {
         /// Notebook type.
         scope: Scope,
@@ -68,15 +82,20 @@ enum Action {
         mode: Mode,
     },
     /// Pause memory without changing the configured permissions.
+    #[command(hide = true)]
     Suspend,
     /// Restore previously configured permissions.
+    #[command(hide = true)]
     Resume,
-    /// Turn both scopes off without deleting notes.
-    Off,
     /// Show a bounded initial snapshot of enabled notebooks.
     Context,
-    /// Show a compact index.
-    List(Target),
+    /// Show the archive overview, or list notes in one scope.
+    #[command(alias = "overview")]
+    List {
+        /// Select global preferences or this project's notebook.
+        #[arg(long)]
+        scope: Option<Scope>,
+    },
     /// Find a case-insensitive substring in note names and text.
     Search {
         /// Search phrase, not query syntax.
@@ -140,6 +159,7 @@ enum Action {
         read_only: bool,
     },
     /// Run one native plugin tool with JSON arguments on stdin.
+    #[command(hide = true)]
     Tool {
         /// Only `memory_read` and `memory_write` are accepted.
         name: String,
@@ -148,6 +168,7 @@ enum Action {
         binding: String,
     },
     /// Handle a local client startup or permission event on stdin.
+    #[command(hide = true)]
     Hook,
     /// Check the executable and effective notebook access.
     Doctor,
@@ -222,32 +243,67 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
         }
         Status => {
             let cfg = policy::config(dir)?;
-            let data = json!({"suspended":cfg.suspended,"configured":cfg.modes,"effective":policy::access(dir)?});
-            print(&serde_json::to_string_pretty(&data)?, data);
+            let access = policy::access(dir)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({"suspended":cfg.suspended,"configured":cfg.modes,"effective":access})
+                );
+            } else if cfg.suspended {
+                println!("Memory paused. Run `nolan resume` to resume.");
+            } else {
+                for scope in [Scope::Project, Scope::Global] {
+                    let label = if access.modes.contains_key(&scope) {
+                        "ON"
+                    } else {
+                        "OFF"
+                    };
+                    println!("{scope:?}: {label}");
+                }
+            }
         }
-        Trust | Untrust | Link { .. } | Access { .. } | Off | Suspend | Resume => {
+        Trust
+        | Untrust
+        | Link { .. }
+        | Access { .. }
+        | On { .. }
+        | Off { .. }
+        | Suspend
+        | Resume => {
             policy::configure(dir, |cfg| {
                 match cli.command {
                     Trust => {
-                        cfg.trusted.entry(policy::identity()?.0).or_default();
+                        cfg.blocked.remove(&policy::identity()?.0);
                     }
                     Untrust => {
-                        cfg.trusted.remove(&policy::identity()?.0);
+                        cfg.blocked.insert(policy::identity()?.0);
                     }
                     Link { id } => {
-                        let (key, origin) = policy::identity()?;
-                        let entry = cfg.trusted.get_mut(&key).context("run nolan trust first")?;
-                        *entry = if let Some(id) = id {
+                        let key = policy::identity()?.0;
+                        cfg.trusted.remove(&key);
+                        if let Some(id) = id {
                             policy::slug(&id)?;
-                            format!("manual/{id}")
+                            cfg.projects.insert(key, format!("manual/{id}"));
                         } else {
-                            origin.context("no unambiguous Git origin; specify a manual ID")?
-                        };
+                            cfg.projects.remove(&key);
+                        }
                     }
+                    Access {
+                        scope,
+                        mode: Mode::Off,
+                    } => cfg.switch(scope, false),
                     Access { scope, mode } => {
+                        cfg.disabled.remove(&scope);
                         cfg.modes.insert(scope, mode);
                     }
-                    Off => cfg.modes.clear(),
+                    On { scope } | Off { scope } => {
+                        let on = matches!(cli.command, On { .. });
+                        for target in [Scope::Global, Scope::Project] {
+                            if scope.is_none_or(|selected| selected == target) {
+                                cfg.switch(target, on);
+                            }
+                        }
+                    }
                     Suspend => cfg.suspended = true,
                     Resume => cfg.suspended = false,
                     _ => unreachable!(),
@@ -261,33 +317,91 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Show project names and counts, never note text.
+fn overview(root: &Path, access: &policy::Access, as_json: bool) -> Result<()> {
+    if access.modes.is_empty() {
+        show(
+            as_json,
+            "Memory is off or blocked here.",
+            json!({"global":null,"projects":null,"total":null,"project_notes":null}),
+        );
+        return Ok(());
+    }
+    let global = access
+        .modes
+        .contains_key(&Scope::Global)
+        .then(|| {
+            store::list(&store::directory(root, "global", false)?, true).map(|notes| notes.len())
+        })
+        .transpose()?;
+    let projects = access
+        .modes
+        .contains_key(&Scope::Project)
+        .then(|| store::project_counts(root))
+        .transpose()?;
+    let project_notes = projects
+        .as_ref()
+        .map(|counts| counts.values().sum::<usize>());
+    let total = global.unwrap_or_default() + project_notes.unwrap_or_default();
+    if as_json {
+        println!(
+            "{}",
+            json!({"total":total,"global":global,"project_notes":project_notes,"projects":projects})
+        );
+        return Ok(());
+    }
+    let count = |n: Option<usize>| n.map_or_else(|| "off".to_owned(), |n| n.to_string());
+    println!(
+        "Notes: {total}  ·  Global: {}  ·  Project notes: {}  ·  Projects: {}",
+        count(global),
+        count(project_notes),
+        count(projects.as_ref().map(|p| p.len()))
+    );
+    if let Some(projects) = projects {
+        for (name, notes) in projects {
+            println!("  {notes:>3}  {name}");
+        }
+    }
+    Ok(())
+}
+
+/// Keep the scoped JSON format stable for scripts and native integrations.
+fn show_index(as_json: bool, notes: &[store::Note]) {
+    if as_json {
+        let entries: Vec<_> = notes
+            .iter()
+            .map(|n| json!({"slug":n.slug,"summary":n.summary()}))
+            .collect();
+        println!("{}", json!(entries));
+    } else {
+        print!("{}", store::preview(notes));
+    }
+}
+
 /// Data commands share the same authorization and storage boundary.
 fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
     use Action::*;
     let print = |s: &str, v| show(as_json, s, v);
     let access = policy::access(dir)?;
-    ensure!(
-        !access.modes.is_empty(),
-        "no active notebook; check nolan status"
-    );
-    let load = |scope| {
-        let space = access.space(scope, Mode::Read)?;
-        store::list(
-            &store::directory(root, space, false)?,
-            scope == Scope::Global,
-        )
-    };
+    let load = |scope| store::load(root, &access, scope);
     match cmd {
-        List(target) | Search { target, .. } => {
-            let mut notes = load(target.scope)?;
-            if let Search { query, .. } = cmd {
-                store::search(&mut notes, &query)?;
+        List { scope: None } => overview(root, &access, as_json)?,
+        List { scope: Some(scope) } => {
+            if !access.modes.contains_key(&scope) {
+                print(&format!("{scope:?} memory is off."), json!([]));
+                return Ok(());
             }
-            let entries: Vec<_> = notes
-                .iter()
-                .map(|n| json!({"slug":n.slug,"summary":n.summary()}))
-                .collect();
-            print(&store::preview(&notes), json!(entries));
+            let notes = load(scope)?;
+            if !as_json && notes.is_empty() {
+                println!("No notes yet.");
+            } else {
+                show_index(as_json, &notes);
+            }
+        }
+        Search { query, target } => {
+            let mut notes = load(target.scope)?;
+            store::search(&mut notes, &query)?;
+            show_index(as_json, &notes);
         }
         Read(key) => {
             let note = load(key.target.scope)?

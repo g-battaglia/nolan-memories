@@ -53,7 +53,7 @@ export default function nolan(pi: ExtensionAPI): void {
     else for (const controller of pendingWrites) controller.abort();
     if (next.length !== active.length || next.some((name, i) => name !== active[i])) pi.setActiveTools(next);
     if (!ctx?.hasUI) return;
-    const status = (s: Scope) => state?.modes[s] ? "ON" : state?.configured[s] && state.configured[s] !== "off" ? "OFF*" : "OFF";
+    const status = (scope: Scope) => state?.modes[scope] ? "ON" : "OFF";
     ctx.ui.setStatus("pi-memory", `Mem G:${status("global")} P:${status("project")}`);
   }
 
@@ -177,33 +177,35 @@ export default function nolan(pi: ExtensionAPI): void {
         await load(ctx, true);
         while (current(ctx)) {
           const live = current(ctx)!;
-          const choices = scopes.filter(s => live.modes[s]).map(s => `Browse ${s}`);
-          if (!restrictions.size) choices.push("Global access", "Project access", "Trust this clone", "Link Git origin", "Link manual ID", live.suspended ? "Resume" : "Suspend", "Disable all");
-          if (!choices.length) return ctx.ui.notify("No readable memory", "info");
-          const choice = await ctx.ui.select("Nolan Memories", choices);
-          if (!choice || !choices.includes(choice) || current(ctx) !== live) return;
-          if (choice.startsWith("Browse")) {
-            const scope = choice === "Browse global" ? "global" : "project";
-            const index = await call(ctx, "memory_read", { scope });
-            const rows = index.split("\n").filter(line => /^[a-z0-9_-]+: /.test(line));
-            if (!rows.length) { ctx.ui.notify("No notes yet", "info"); continue; }
-            const selected = await ctx.ui.select("Read note", rows);
-            if (selected && rows.includes(selected) && current(ctx) === live) {
-              const note = await call(ctx, "memory_read", { scope, id: selected.split(":")[0] });
-              ctx.ui.notify(JSON.parse(note).body, "info");
+          // One switch per scope. Do not offer to override a local exclusion.
+          const actions = new Map<string, () => Promise<void>>();
+          if (!restrictions.size) {
+            if (live.suspended) actions.set("Resume memory", () => change("resume"));
+            else for (const scope of scopes) {
+              if (live.modes[scope]) actions.set(`Disable ${scope}`, () => change("off", scope));
+              else if (!live.configured[scope] || live.configured[scope] === "off") {
+                actions.set(`Enable ${scope}`, () => change("on", scope));
+              }
             }
-          } else if (choice.endsWith("access")) {
-            const scope = choice === "Global access" ? "global" : "project";
-            const modes = ["off", "read", "read-write"];
-            const mode = await ctx.ui.select(`${scope} access across trusted projects (${live.configured[scope] ?? "off"})`, modes);
-            if (mode && modes.includes(mode)) await change("access", scope, mode);
-          } else if (choice === "Trust this clone") await change("trust");
-          else if (choice === "Link Git origin") await change("link");
-          else if (choice === "Link manual ID") {
-            const value = await ctx.ui.input("Manual project ID (lowercase slug)");
-            if (value) await change("link", "--", value);
-          } else if (choice === "Disable all") return await change("off");
-          else await change(live.suspended ? "resume" : "suspend");
+          }
+          for (const scope of scopes) {
+            if (!live.modes[scope]) continue;
+            actions.set(`Browse ${scope}`, async () => {
+              const index = await call(ctx, "memory_read", { scope });
+              const rows = index.split("\n").filter(line => /^[a-z0-9_-]+: /.test(line));
+              if (!rows.length) return ctx.ui.notify("No notes yet", "info");
+              const selected = await ctx.ui.select("Read note", rows);
+              if (selected && rows.includes(selected) && current(ctx) === live) {
+                const note = await call(ctx, "memory_read", { scope, id: selected.split(":")[0] });
+                ctx.ui.notify(JSON.parse(note).body, "info");
+              }
+            });
+          }
+          if (!actions.size) return ctx.ui.notify("Memory is unavailable here", "info");
+          const choice = await ctx.ui.select("Memory · all Nolan clients", [...actions.keys()]);
+          const action = choice && actions.get(choice);
+          if (!action || current(ctx) !== live) return;
+          await action();
         }
       } catch (error) { ctx.ui.notify(String(error), "error"); }
     },

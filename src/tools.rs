@@ -60,11 +60,7 @@ pub fn call(
         "memory_read" => {
             let request: Lookup = serde_json::from_value(args)
                 .map_err(|_| anyhow::anyhow!("invalid read arguments"))?;
-            let space = access.space(request.scope, Mode::Read)?;
-            let mut notes = store::list(
-                &store::directory(root, space, false)?,
-                request.scope == Scope::Global,
-            )?;
+            let mut notes = store::load(root, &access, request.scope)?;
             if let Some(id) = request.id {
                 ensure!(request.query.is_none(), "use either id or query");
                 policy::slug(&id)?;
