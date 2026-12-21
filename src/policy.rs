@@ -60,6 +60,9 @@ pub struct Access {
     pub trusted: bool,
     /// Effective permissions, not merely configured preferences.
     pub modes: BTreeMap<Scope, Mode>,
+    /// Pin native tool calls to the clone and notebook seen at session start.
+    #[serde(skip)]
+    pub binding: String,
     /// Private routing information, never included in status.
     #[serde(skip)]
     project: Option<String>,
@@ -448,6 +451,7 @@ pub fn access(dir: &Path) -> Result<Access> {
     modes.retain(|_, mode| *mode != Mode::Off);
     Ok(Access {
         trusted: true,
+        binding: hex(&Sha256::digest(format!("{key}\0{project}"))),
         modes,
         project: Some(project.clone()),
     })

@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "SessionStart": [{
+      "matcher": "startup|resume|clear|compact",
+      "hooks": [{ "type": "command", "command": "nolan hook", "timeout": 5 }]
+    }],
+    "PreToolUse": [{
+      "matcher": ".*nolan.*memory_(read|write)$",
+      "hooks": [{ "type": "command", "command": "nolan hook", "timeout": 5 }]
+    }]
+  }
+}

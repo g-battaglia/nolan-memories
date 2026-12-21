@@ -18,6 +18,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --document-private-items
+      - name: Exercise Pi and OpenCode adapters against the debug CLI
+        if: runner.os == 'Linux'
+        run: |
+          profile="$RUNNER_TEMP/nolan-hosts"
+          mkdir -p "$profile/tests"
+          cp -R plugins "$profile/"
+          cp tests/plugins.mjs "$profile/tests/"
+          npm install --prefix "$profile" --ignore-scripts --no-audit --no-fund typebox@1.4.10 @opencode-ai/plugin@1.19.6
+          PATH="$PWD/target/debug:$PATH" node --experimental-strip-types --test "$profile/tests/plugins.mjs"
       - name: Build Python wheel
         run: |
           python3 -m venv "$RUNNER_TEMP/build"

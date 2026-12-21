@@ -1,7 +1,8 @@
 //! Local-first memory for coding agents. The CLI has no network client or daemon.
+mod mcp;
 mod policy;
-mod skill;
 mod store;
+mod tools;
 mod transfer;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -132,9 +133,23 @@ enum Action {
         #[command(flatten)]
         target: Target,
     },
-    /// Install or remove the optional shared skill, never the notes.
-    Setup(skill::Setup),
-    /// Check the executable and optional skill locations.
+    /// Serve scoped memory tools to a local MCP client over stdio.
+    Mcp {
+        /// Never expose or execute writes, regardless of notebook permissions.
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Run one native plugin tool with JSON arguments on stdin.
+    Tool {
+        /// Only `memory_read` and `memory_write` are accepted.
+        name: String,
+        /// Notebook fingerprint from context --json, not a path.
+        #[arg(long)]
+        binding: String,
+    },
+    /// Handle a local client startup or permission event on stdin.
+    Hook,
+    /// Check the executable and effective notebook access.
     Doctor,
 }
 
@@ -161,7 +176,7 @@ fn main() -> Result<()> {
     run(cli, &home, &dir)
 }
 
-/// Dispatch configuration without reading any notes.
+/// Keep session transports and user administration separate from notebook commands.
 fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
     use Action::*;
     let print = |s: &str, v| show(cli.json, s, v);
@@ -174,8 +189,37 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
                 json!({"ok":true}),
             );
         }
-        Setup(args) => return skill::setup(home, args, cli.json),
-        Doctor => return skill::doctor(home, cli.json),
+        Mcp { read_only } => return mcp::serve(dir, &root, read_only),
+        Tool { name, binding } => {
+            let args = tools::input()?;
+            let result = tools::call(dir, &root, &binding, &name, args, false)?;
+            print(&result, json!({"text":result}));
+        }
+        Hook => return tools::hook(dir, &root),
+        Doctor => {
+            let data = json!({
+                "binary": std::env::current_exe()?,
+                "version": env!("CARGO_PKG_VERSION"),
+                "effective": policy::access(dir)?
+            });
+            print(&serde_json::to_string_pretty(&data)?, data);
+        }
+        Context => {
+            let mut access = policy::access(dir)?;
+            let text = store::context(&root, &mut access)?;
+            if cli.json {
+                let config = policy::config(dir)?;
+                println!(
+                    "{}",
+                    json!({
+                        "context": text, "modes": access.modes, "binding": access.binding,
+                        "configured": config.modes, "suspended": config.suspended
+                    })
+                );
+            } else if !text.is_empty() {
+                println!("{}", text.trim_end());
+            }
+        }
         Status => {
             let cfg = policy::config(dir)?;
             let data = json!({"suspended":cfg.suspended,"configured":cfg.modes,"effective":policy::access(dir)?});
@@ -222,10 +266,6 @@ fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
     use Action::*;
     let print = |s: &str, v| show(as_json, s, v);
     let access = policy::access(dir)?;
-    if access.modes.is_empty() && matches!(cmd, Context) {
-        print("", json!({"context":""}));
-        return Ok(());
-    }
     ensure!(
         !access.modes.is_empty(),
         "no active notebook; check nolan status"
@@ -238,22 +278,10 @@ fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
         )
     };
     match cmd {
-        Context => {
-            let text = store::context(root, &access)?;
-            print(&text, json!({"context":text}));
-        }
         List(target) | Search { target, .. } => {
             let mut notes = load(target.scope)?;
             if let Search { query, .. } = cmd {
-                let needle = query.trim().to_lowercase();
-                ensure!(
-                    !needle.is_empty() && needle.len() <= 512,
-                    "invalid search phrase"
-                );
-                notes.retain(|n| {
-                    n.slug.contains(&needle) || n.body.to_lowercase().contains(&needle)
-                });
-                notes.truncate(50);
+                store::search(&mut notes, &query)?;
             }
             let entries: Vec<_> = notes
                 .iter()

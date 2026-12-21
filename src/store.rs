@@ -340,6 +340,18 @@ fn persist(
     publish(&manifest, &index, true).context("notes written but index update failed")
 }
 
+/// The CLI and agent tools share literal, case-insensitive search and result limits.
+pub fn search(notes: &mut Vec<Note>, query: &str) -> Result<()> {
+    let needle = query.trim().to_lowercase();
+    ensure!(
+        !needle.is_empty() && needle.len() <= 512,
+        "invalid search phrase"
+    );
+    notes.retain(|n| n.slug.contains(&needle) || n.body.to_lowercase().contains(&needle));
+    notes.truncate(50);
+    Ok(())
+}
+
 /// Return compact, complete entries. Full bodies are retrieved separately.
 pub fn preview(notes: &[Note]) -> String {
     let mut out = String::new();
@@ -356,7 +368,7 @@ pub fn preview(notes: &[Note]) -> String {
 }
 
 /// A malformed notebook must not suppress the other or disclose its contents.
-pub fn context(root: &Path, access: &Access) -> Result<String> {
+pub fn context(root: &Path, access: &mut Access) -> Result<String> {
     let mut output = String::new();
     let mut failed = false;
     for scope in [Scope::Global, Scope::Project] {
@@ -366,6 +378,7 @@ pub fn context(root: &Path, access: &Access) -> Result<String> {
         let Ok(notes) =
             directory(root, space, false).and_then(|d| list(&d, scope == Scope::Global))
         else {
+            access.modes.remove(&scope);
             eprintln!("{scope:?} memory unavailable");
             failed = true;
             continue;
@@ -383,7 +396,7 @@ pub fn context(root: &Path, access: &Access) -> Result<String> {
         }
     }
     if output.is_empty() {
-        if failed {
+        if failed && access.modes.is_empty() {
             bail!("memory unavailable");
         }
         return Ok(output);

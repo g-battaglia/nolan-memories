@@ -1,0 +1,6 @@
+{
+  "name": "nolan-memories",
+  "author": { "name": "g-battaglia" },
+  "version": "0.2.0",
+  "description": "Recall and maintain local Markdown notes with scoped tools and session context."
+}

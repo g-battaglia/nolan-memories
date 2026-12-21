@@ -1,6 +1,0 @@
-{
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "nolan-memories",
-  "version": "0.1.0",
-  "description": "Recall project decisions and personal preferences with Nolan Memories. Requires local shell access to nolan."
-}

@@ -1,8 +1,8 @@
 //! End-to-end tests use separate processes and synthetic homes, never personal notes.
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     process::{Command, Output, Stdio},
@@ -343,61 +343,157 @@ fn reject_unsafe_files_and_oversized_notes() {
 fn plugin_contract() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let json = |p: &Path| serde_json::from_slice::<Value>(&fs::read(p).unwrap()).unwrap();
-    let marketplace = json(&root.join(".agents/plugins/marketplace.json"));
+    let root = root.join("plugins");
+    let marketplace = json(&root.join("chatgpt/.claude-plugin/marketplace.json"));
     let plugin = &marketplace["plugins"][0];
     assert_eq!(plugin["name"], env!("CARGO_PKG_NAME"));
-    assert_eq!(plugin["source"]["path"], "./plugin/chatgpt");
+    assert_eq!(plugin["source"]["path"], "./");
     for (host, file) in [
-        ("chatgpt", "plugin.json"),
+        ("chatgpt", ".codex-plugin/plugin.json"),
         ("claude", ".claude-plugin/plugin.json"),
         ("pi", "package.json"),
     ] {
-        let folder = root.join("plugin").join(host);
+        let folder = root.join(host);
         let manifest = json(&folder.join(file));
         assert_eq!(manifest["name"], plugin["name"]);
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
-        let skill = fs::read_to_string(folder.join("skills/nolan-memories/SKILL.md")).unwrap();
-        assert!(skill.contains("name: nolan-memories") && skill.contains("nolan context"));
         if host == "pi" {
-            assert!(
-                folder
-                    .join(manifest["pi"]["prompts"][0].as_str().unwrap())
-                    .is_file()
-            );
-        } else {
-            let hooks = json(&folder.join("hooks/hooks.json"));
+            for key in ["extensions", "prompts"] {
+                assert!(
+                    folder
+                        .join(manifest["pi"][key][0].as_str().unwrap())
+                        .is_file()
+                );
+            }
+            continue;
+        }
+        let skill = fs::read_to_string(folder.join("skills/nolan-memories/SKILL.md")).unwrap();
+        assert!(skill.contains("memory_read") && skill.contains("memory_write"));
+        let hooks = json(&folder.join("hooks/hooks.json"));
+        for event in ["SessionStart", "PreToolUse"] {
             assert_eq!(
-                hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
-                "nolan context"
+                hooks["hooks"][event][0]["hooks"][0]["command"],
+                "nolan hook"
             );
         }
+        let mcp = json(&folder.join(".mcp.json"));
+        assert_eq!(
+            mcp["mcpServers"]["nolan"],
+            json!({"type":"stdio", "command":"nolan", "args":["mcp"]})
+        );
     }
-    assert!(root.join("plugin/opencode/nolan.js").is_file());
-    let env = Sandbox::ready();
-    let preview: Value = serde_json::from_str(&env.ok("setup --dry-run --json", "")).unwrap();
-    assert!(
-        preview["path"]
-            .as_str()
-            .unwrap()
-            .ends_with(".agents/skills/nolan-memories/SKILL.md")
-    );
-    assert!(env.ok("--version", "").starts_with("nolan "));
+    assert!(root.join("opencode/nolan.js").is_file());
 }
 
-/// A setup preview never installs anything. Unrelated skills are not overwritten.
+/// Hooks omit child sessions and explicitly deny plan writes without granting reads.
 #[test]
-fn skill_preview_and_conflicts() {
+fn session_hooks() {
     let env = Sandbox::ready();
-    let target = env.0.path().join(".agents/skills/nolan-memories");
-    env.ok("setup --dry-run", "");
-    assert!(!target.exists());
-    fs::create_dir_all(&target).unwrap();
-    fs::write(target.join("SKILL.md"), "user content").unwrap();
-    assert!(!env.run("setup --dry-run", "").status.success());
-    assert_eq!(
-        fs::read_to_string(target.join("SKILL.md")).unwrap(),
-        "user content"
+    env.ok("save example", "Synthetic note");
+    let start = r#"{"hook_event_name":"SessionStart"}"#;
+    assert!(env.ok("hook", start).contains("Synthetic note"));
+    let mismatch = env.run("hook", r#"{"hook_event_name":"SessionStart","cwd":"/"}"#);
+    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+    assert!(
+        env.ok(
+            "hook",
+            r#"{"hook_event_name":"SessionStart","agent_id":"worker"}"#
+        )
+        .is_empty()
     );
+    let write = r#"{"hook_event_name":"PreToolUse","tool_name":"mcp__nolan__memory_write","permission_mode":"plan"}"#;
+    assert!(env.ok("hook", write).contains("deny"));
+    assert!(env.ok("hook", &write.replace("write", "read")).is_empty());
+    env.ok("off", "");
+    assert!(env.ok("hook", start).is_empty());
+}
+
+/// Exercise real stdio framing, conflicts, revocation and relinking on a live connection.
+#[test]
+fn mcp_session() {
+    let env = Sandbox::ready();
+    let mut child = env.command("mcp").spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |method: &str, params: Value| {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":"test","method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], "test");
+        response
+    };
+    assert_eq!(
+        request("initialize", json!({"protocolVersion":"2025-06-18"}))["result"]["protocolVersion"],
+        "2025-06-18"
+    );
+    assert_eq!(
+        request("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut call =
+        |name: &str, args: Value| request("tools/call", json!({"name":name,"arguments":args}));
+    let save = json!({"scope":"project","id":"one","action":"save","text":"Synthetic"});
+    assert_eq!(
+        call("memory_write", save.clone())["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        call("memory_write", save.clone())["result"]["isError"],
+        true
+    );
+    assert!(call("trust", json!({}))["error"].is_object());
+    let read = json!({"scope":"project","id":"one"});
+    let note = call("memory_read", read.clone());
+    assert!(
+        note["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Synthetic")
+    );
+    env.ok("access project read", "");
+    assert_eq!(
+        call(
+            "memory_write",
+            json!({"scope":"project","id":"two","action":"save","text":"Blocked"})
+        )["result"]["isError"],
+        true
+    );
+    env.ok("link another", "");
+    assert_eq!(
+        call("memory_read", json!({"scope":"project"}))["result"]["isError"],
+        true
+    );
+    env.ok("off", "");
+    assert_eq!(call("memory_read", read)["result"]["isError"], true);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// Hidden tools are not callable, and notifications cannot cause side effects.
+#[test]
+fn mcp_read_only() {
+    let env = Sandbox::ready();
+    let input = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_write","arguments":{"scope":"project","action":"save","id":"x","text":"blocked"}}}
+"#;
+    let output = env.ok("mcp --read-only", input);
+    assert_eq!(output.lines().count(), 3);
+    assert!(output.contains("memory_read") && !output.contains("memory_write"));
+    assert!(output.contains("-32602"));
+    assert!(env.ok("list", "").is_empty());
+    env.ok("off", "");
+    assert!(!env.ok("mcp", input).contains("memory_read"));
 }
 
 /// Never create a remote or a commit. Manual changes outrank a stale index.

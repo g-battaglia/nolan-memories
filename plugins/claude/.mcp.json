@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "nolan": { "type": "stdio", "command": "nolan", "args": ["mcp"] }
+  }
+}

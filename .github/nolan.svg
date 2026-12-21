@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 344" width="1280" height="344" role="img" aria-labelledby="title desc">
+  <title id="title">Nolan Memories — Git-backed memory for AI coding agents</title>
+  <desc id="desc">A brass memory wheel with interlocking petals and movable alphabet rings against a star chart, inspired by Giordano Bruno's art of memory.</desc>
+  <defs>
+    <radialGradient id="sky" cx="82%" cy="50%" r="85%">
+      <stop stop-color="#204f61"/><stop offset=".46" stop-color="#122e46"/><stop offset="1" stop-color="#101c34"/>
+    </radialGradient>
+    <pattern id="stars" width="353" height="197" patternUnits="userSpaceOnUse" fill="#bbdfe3">
+      <circle cx="21" cy="80" r=".9"/><circle cx="96" cy="18" r="1.1"/><circle cx="207" cy="41" r=".7"/>
+      <circle cx="248" cy="160" r="1"/><circle cx="309" cy="101" r="1.4"/><circle cx="180" cy="138" r=".9"/>
+      <path d="M41 23h2m18 101h1m83 50h2m-30-55h1m180 59h2m-33-135h1m53-31h2m-114 54h1m-147 111h2" stroke="#e9f1e4"/>
+    </pattern>
+    <path id="star" fill="#ffe5a7" d="M0-10 1.8-2 8 0 1.8 2 0 10-1.8 2-8 0-1.8-2Z"/>
+    <g id="sector" stroke="#edc783" fill="none">
+      <path d="M0-105V-146 M0-150V-156 M-9.4-149.7l-.3-4 M9.4-149.7l.3-4 M0-81V-94"/>
+      <path d="M0 0Q-48-50 0-84Q48-50 0 0Z" stroke="#83bab7"/>
+      <path d="M0-32-14-79 0-101 14-79Z"/>
+      <circle cy="-84" r="3.5" fill="#18384a"/>
+      <path d="M0-58V-74"/>
+    </g>
+    <g id="quarter">
+      <use xlink:href="#sector"/><use xlink:href="#sector" transform="rotate(15)"/><use xlink:href="#sector" transform="rotate(30)"/>
+      <use xlink:href="#sector" transform="rotate(45)"/><use xlink:href="#sector" transform="rotate(60)"/><use xlink:href="#sector" transform="rotate(75)"/>
+    </g>
+    <g id="ray"><path d="M0-53 6-7 0 0-6-7Z" fill="#edc783"/><path d="M0-49V-3L5-7Z" fill="#a16c43"/></g>
+    <g id="cross"><use xlink:href="#ray"/><use xlink:href="#ray" transform="rotate(90)"/><use xlink:href="#ray" transform="rotate(180)"/><use xlink:href="#ray" transform="rotate(270)"/></g>
+  </defs>
+  <rect width="1280" height="344" fill="url(#sky)"/>
+  <rect width="1280" height="344" fill="url(#stars)" opacity=".55"/>
+  <g transform="translate(1010 172)" fill="none" stroke="#8ec9c6" stroke-opacity=".36">
+    <circle r="193"/><circle r="210" stroke-dasharray="2 7"/><circle r="281"/>
+    <ellipse rx="380" ry="111" transform="rotate(-27)"/><ellipse rx="498" ry="159" transform="rotate(26)"/>
+    <path d="M-420 194 Q-366 88 269-70 M-286-177 290 173"/>
+  </g>
+  <use xlink:href="#star" x="698" y="72"/><use xlink:href="#star" x="775" y="243"/><use xlink:href="#star" x="1202" y="107"/>
+  <use xlink:href="#star" x="1250" y="274"/><use xlink:href="#star" x="70" y="270"/>
+  <g transform="translate(1010 172)" fill="none" stroke="#edc783">
+    <circle r="157" fill="#13283c" stroke-width="2"/><circle r="149"/><circle r="145"/>
+    <circle r="119"/><circle r="115" stroke-width="2"/><circle r="105" fill="#193e4d"/>
+    <circle r="110" stroke-width="4" stroke-dasharray="1 6.2"/>
+    <use xlink:href="#quarter"/><use xlink:href="#quarter" transform="rotate(90)"/>
+    <use xlink:href="#quarter" transform="rotate(180)"/><use xlink:href="#quarter" transform="rotate(270)"/>
+    <g fill="#fbe3ab" stroke="none" font-family="Georgia,serif" font-size="17" text-anchor="middle" transform="rotate(7.5)">
+      <text y="-126">A</text><text transform="rotate(15)" y="-126">B</text><text transform="rotate(30)" y="-126">C</text><text transform="rotate(45)" y="-126">D</text>
+      <text transform="rotate(60)" y="-126">E</text><text transform="rotate(75)" y="-126">F</text><text transform="rotate(90)" y="-126">G</text><text transform="rotate(105)" y="-126">H</text>
+      <text transform="rotate(120)" y="-126">I</text><text transform="rotate(135)" y="-126">K</text><text transform="rotate(150)" y="-126">L</text><text transform="rotate(165)" y="-126">M</text>
+      <text transform="rotate(180)" y="-126">N</text><text transform="rotate(195)" y="-126">O</text><text transform="rotate(210)" y="-126">P</text><text transform="rotate(225)" y="-126">Q</text>
+      <text transform="rotate(240)" y="-126">R</text><text transform="rotate(255)" y="-126">S</text><text transform="rotate(270)" y="-126">T</text><text transform="rotate(285)" y="-126">U</text>
+      <text transform="rotate(300)" y="-126">V</text><text transform="rotate(315)" y="-126">X</text><text transform="rotate(330)" y="-126">Y</text><text transform="rotate(345)" y="-126">Z</text>
+    </g>
+    <circle r="46" fill="#101c34"/><circle r="40" stroke-dasharray="1 4.24" stroke-width="4"/>
+    <use xlink:href="#cross" transform="rotate(45) scale(.67)"/><use xlink:href="#cross"/><circle r="8" fill="#ffe5a7"/>
+  </g>
+  <g transform="translate(80 0)">
+    <text y="176" fill="#fff3d4" font-family="Georgia, 'Times New Roman', serif" font-size="88" letter-spacing="-2">Nolan Memories</text>
+    <text x="3" y="229" fill="#b5dedb" font-family="Helvetica, Arial, sans-serif" font-size="29">Git-backed memory for AI coding agents</text>
+  </g>
+</svg>
