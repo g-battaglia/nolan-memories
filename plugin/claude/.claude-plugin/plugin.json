@@ -1,0 +1,6 @@
+{
+  "name": "nolan-memories",
+  "author": { "name": "g-battaglia" },
+  "version": "0.1.0",
+  "description": "Recall project decisions and personal preferences with the local nolan CLI."
+}

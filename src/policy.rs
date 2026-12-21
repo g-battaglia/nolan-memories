@@ -5,7 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -79,6 +79,24 @@ impl Access {
     }
 }
 
+/// Allow a user-managed `~/.config` link into private dotfiles, not a linked notebook.
+pub fn config_dir(home: &Path) -> Result<PathBuf> {
+    let mut root = home.join(".config");
+    if root.is_symlink() {
+        root = root.canonicalize()?;
+        let owner = home.metadata()?.uid();
+        ensure!(root.starts_with(home), "settings link outside home");
+        for path in root.ancestors().take_while(|p| *p != home) {
+            let meta = path.metadata()?;
+            ensure!(
+                meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0,
+                "unsafe settings link target"
+            );
+        }
+    }
+    Ok(root.join("nolan-memories"))
+}
+
 /// Create the notebook directory without ever following a symlink at its leaf.
 pub fn private_dir(dir: &Path) -> Result<()> {
     let parent = dir.parent().context("missing parent")?;
@@ -101,7 +119,7 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check a database file or sidecar before SQLite opens it.
+/// Reject shared or redirected private files before reading them.
 pub fn private_file(path: &Path) -> Result<bool> {
     let meta = match path.symlink_metadata() {
         Ok(m) => m,
@@ -141,6 +159,11 @@ pub fn config(dir: &Path) -> Result<Config> {
 /// Serialize local policy edits and replace the old settings atomically.
 pub fn configure(dir: &Path, change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
     private_dir(dir)?;
+    // Dotfiles may be tracked. Exclude the entire private directory, including this rule.
+    let ignore = dir.join(".gitignore");
+    if !ignore.try_exists()? {
+        File::create_new(&ignore)?.write_all(b"*\n")?;
+    }
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -335,11 +358,16 @@ pub fn identity() -> Result<(String, Option<String>)> {
         meta.ino(),
         meta.created().ok()
     ));
-    let mut fingerprint = String::new();
-    for byte in key.finalize() {
-        write!(fingerprint, "{byte:02x}")?;
+    Ok((hex(&key.finalize()), origin))
+}
+
+/// Encode a fingerprint or revision as a portable lowercase string.
+pub fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("writing to String is infallible");
     }
-    Ok((fingerprint, origin))
+    out
 }
 
 /// Only the memory subsection is meaningful in a project settings file.
@@ -367,8 +395,7 @@ pub fn access(dir: &Path) -> Result<Access> {
         ensure!(
             project.contains('/')
                 && project.split('/').all(|s| !s.is_empty()
-                    && s != "."
-                    && s != ".."
+                    && s.as_bytes()[0].is_ascii_alphanumeric()
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))),
             "invalid binding"
@@ -377,7 +404,7 @@ pub fn access(dir: &Path) -> Result<Access> {
     let cwd = std::env::current_dir()?.canonicalize()?;
     for folder in std::iter::once(cwd.as_path()).chain(root(&cwd)?.filter(|r| *r != cwd)) {
         for path in [
-            folder.join(".memory.toml"),
+            folder.join(".nolan-memories.toml"),
             folder.join(".pi/settings.json"),
         ] {
             if path.parent().is_some_and(|p| p.is_symlink()) {
@@ -390,7 +417,7 @@ pub fn access(dir: &Path) -> Result<Access> {
                 }
             }
             let raw = text(&path, 1 << 20)?;
-            let settings: Settings = if path.ends_with(".memory.toml") {
+            let settings: Settings = if path.ends_with(".nolan-memories.toml") {
                 toml::from_str(&raw).ok()
             } else {
                 serde_json::from_str(&raw).ok()

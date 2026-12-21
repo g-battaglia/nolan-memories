@@ -3,9 +3,6 @@ use anyhow::{Result, ensure};
 use serde_json::json;
 use std::{fs, io::Write, path::Path};
 
-/// The same source ships in the repository and in the native binary.
-const SKILL: &str = include_str!("../SKILL.md");
-
 /// One copy per discovery root. Never follow an existing skill symlink.
 #[derive(clap::Args)]
 pub struct Setup {
@@ -22,8 +19,18 @@ pub struct Setup {
 
 /// Install atomically, never overwriting an unrelated user file.
 pub fn setup(home: &Path, args: Setup, json: bool) -> Result<()> {
-    let root = if args.claude { ".claude" } else { ".agents" };
-    let target = home.join(root).join("skills/memory");
+    let (root, skill) = if args.claude {
+        (
+            ".claude",
+            include_str!("../plugin/claude/skills/nolan-memories/SKILL.md"),
+        )
+    } else {
+        (
+            ".agents",
+            include_str!("../plugin/pi/skills/nolan-memories/SKILL.md"),
+        )
+    };
+    let target = home.join(root).join("skills/nolan-memories");
     for path in target.ancestors().take(3) {
         ensure!(!path.is_symlink(), "skill path is a symlink");
     }
@@ -32,7 +39,7 @@ pub fn setup(home: &Path, args: Setup, json: bool) -> Result<()> {
     let exists = path.try_exists()?;
     if exists {
         ensure!(
-            crate::policy::text(&path, 65536)? == SKILL,
+            crate::policy::text(&path, 65536)? == skill,
             "existing skill differs; refusing to overwrite"
         );
     }
@@ -48,7 +55,7 @@ pub fn setup(home: &Path, args: Setup, json: bool) -> Result<()> {
         } else {
             fs::create_dir_all(&target)?;
             let mut tmp = tempfile::NamedTempFile::new_in(&target)?;
-            tmp.write_all(SKILL.as_bytes())?;
+            tmp.write_all(skill.as_bytes())?;
             tmp.persist_noclobber(&path)?;
         }
     }
@@ -59,7 +66,11 @@ pub fn setup(home: &Path, args: Setup, json: bool) -> Result<()> {
 
 /// Report discovery candidates without changing files or starting agents.
 pub fn doctor(home: &Path, json: bool) -> Result<()> {
-    let report = json!({"binary":std::env::current_exe()?,"shared_skill":home.join(".agents/skills/memory/SKILL.md").is_file(),"claude_skill":home.join(".claude/skills/memory/SKILL.md").is_file()});
+    let report = json!({
+        "binary":std::env::current_exe()?,
+        "shared_skill":home.join(".agents/skills/nolan-memories/SKILL.md").is_file(),
+        "claude_skill":home.join(".claude/skills/nolan-memories/SKILL.md").is_file()
+    });
     crate::show(json, &serde_json::to_string_pretty(&report)?, report);
     Ok(())
 }

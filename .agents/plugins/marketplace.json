@@ -1,0 +1,12 @@
+{
+  "name": "nolan-memories",
+  "interface": { "displayName": "Nolan Memories" },
+  "plugins": [
+    {
+      "name": "nolan-memories",
+      "source": { "source": "local", "path": "./plugin/chatgpt" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

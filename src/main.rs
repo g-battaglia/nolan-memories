@@ -1,5 +1,4 @@
 //! Local-first memory for coding agents. The CLI has no network client or daemon.
-mod explore;
 mod policy;
 mod skill;
 mod store;
@@ -16,7 +15,7 @@ use std::{
 
 /// Shared, private notes for coding agents.
 #[derive(Parser)]
-#[command(name = "memory", version)]
+#[command(name = "nolan", version)]
 struct Cli {
     /// Return machine-readable results on stdout.
     #[arg(long, global = true)]
@@ -47,6 +46,8 @@ struct Key {
 /// Human administration is separate from the operations taught to agents.
 #[derive(Subcommand)]
 enum Action {
+    /// Initialize ~/.nolan-memories as a local Git repository, with no remote.
+    Init,
     /// Show configured and effective permissions, without reading notes.
     Status,
     /// Trust this clone (including linked worktrees) or non-Git directory.
@@ -73,15 +74,9 @@ enum Action {
     Off,
     /// Show a bounded initial snapshot of enabled notebooks.
     Context,
-    /// Browse a private, read-only snapshot in the browser.
-    Explore {
-        /// Print a one-use URL instead of opening the default browser.
-        #[arg(long)]
-        no_open: bool,
-    },
     /// Show a compact index.
     List(Target),
-    /// Find a literal phrase with SQLite full-text search.
+    /// Find a case-insensitive substring in note names and text.
     Search {
         /// Search phrase, not query syntax.
         query: String,
@@ -137,12 +132,6 @@ enum Action {
         #[command(flatten)]
         target: Target,
     },
-    /// Back up the entire database inside the private data directory.
-    Backup {
-        /// Confirm inclusion of all notebooks, not just this project.
-        #[arg(long, required = true)]
-        all: bool,
-    },
     /// Install or remove the optional shared skill, never the notes.
     Setup(skill::Setup),
     /// Check the executable and optional skill locations.
@@ -163,20 +152,28 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     ensure!(home.is_absolute(), "expected an absolute HOME");
-    // Resolve macOS /var → /private/var before SQLite's NOFOLLOW checks.
+    // Resolve aliases such as macOS /var before checking private directories.
     let home = home.canonicalize()?;
-    let dir = home.join(".config/memory-mcp");
+    let dir = policy::config_dir(&home)?;
     if dir.symlink_metadata().is_ok() {
         policy::private_dir(&dir)?;
     }
     run(cli, &home, &dir)
 }
 
-/// Dispatch configuration before opening SQLite, so an off switch is a real bypass.
+/// Dispatch configuration without reading any notes.
 fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
     use Action::*;
     let print = |s: &str, v| show(cli.json, s, v);
+    let root = home.join(".nolan-memories");
     match cli.command {
+        Init => {
+            store::init(&root)?;
+            print(
+                "Local repository ready: ~/.nolan-memories",
+                json!({"ok":true}),
+            );
+        }
         Setup(args) => return skill::setup(home, args, cli.json),
         Doctor => return skill::doctor(home, cli.json),
         Status => {
@@ -195,10 +192,7 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
                     }
                     Link { id } => {
                         let (key, origin) = policy::identity()?;
-                        let entry = cfg
-                            .trusted
-                            .get_mut(&key)
-                            .context("run memory trust first")?;
+                        let entry = cfg.trusted.get_mut(&key).context("run nolan trust first")?;
                         *entry = if let Some(id) = id {
                             policy::slug(&id)?;
                             format!("manual/{id}")
@@ -218,13 +212,13 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
             })?;
             print("Settings updated.", json!({"ok":true}));
         }
-        cmd => return notebook(cmd, home, dir, cli.json),
+        cmd => return notebook(cmd, dir, &root, cli.json),
     }
     Ok(())
 }
 
 /// Data commands share the same authorization and storage boundary.
-fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
+fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
     use Action::*;
     let print = |s: &str, v| show(as_json, s, v);
     let access = policy::access(dir)?;
@@ -234,31 +228,33 @@ fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
     }
     ensure!(
         !access.modes.is_empty(),
-        "no active notebook; check memory status"
+        "no active notebook; check nolan status"
     );
-    let data = home.join(".local/share/memory-mcp");
-    // An empty preview should not create a database or any backup files.
-    let preview = matches!(cmd, Import { dry_run: true, .. });
-    let mut db = if preview && !data.join("memory.db").try_exists()? {
-        store::initialize(rusqlite::Connection::open_in_memory()?)?
-    } else {
-        policy::private_dir(&data)?;
-        store::open(&data)?
+    let load = |scope| {
+        let space = access.space(scope, Mode::Read)?;
+        store::list(
+            &store::directory(root, space, false)?,
+            scope == Scope::Global,
+        )
     };
     match cmd {
-        Explore { no_open } => explore::launch(&db, dir, &access, no_open, as_json)?,
         Context => {
-            let text = store::context(&db, &access)?;
+            let text = store::context(root, &access)?;
             print(&text, json!({"context":text}));
         }
         List(target) | Search { target, .. } => {
-            let space = access.space(target.scope, Mode::Read)?;
-            let query = if let Search { ref query, .. } = cmd {
-                Some(query.as_str())
-            } else {
-                None
-            };
-            let notes = store::list(&db, space, query)?;
+            let mut notes = load(target.scope)?;
+            if let Search { query, .. } = cmd {
+                let needle = query.trim().to_lowercase();
+                ensure!(
+                    !needle.is_empty() && needle.len() <= 512,
+                    "invalid search phrase"
+                );
+                notes.retain(|n| {
+                    n.slug.contains(&needle) || n.body.to_lowercase().contains(&needle)
+                });
+                notes.truncate(50);
+            }
             let entries: Vec<_> = notes
                 .iter()
                 .map(|n| json!({"slug":n.slug,"summary":n.summary()}))
@@ -266,8 +262,10 @@ fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
             print(&store::preview(&notes), json!(entries));
         }
         Read(key) => {
-            let space = access.space(key.target.scope, Mode::Read)?;
-            let note = store::read(&db, space, &key.slug)?.context("note not found")?;
+            let note = load(key.target.scope)?
+                .into_iter()
+                .find(|n| n.slug == key.slug)
+                .context("note not found")?;
             print(
                 &format!("{} [{}]\n{}", note.slug, note.version, note.body),
                 json!(note),
@@ -280,9 +278,10 @@ fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
                 .take(store::MAX_NOTE + 1)
                 .read_to_string(&mut body)?;
             ensure!(body.len() as u64 <= store::MAX_NOTE, "note too large");
-            store::write(&mut db, dir, &access, |tx| {
-                store::save(tx, space, &key.slug, &body, if_version.as_deref(), "cli")
-            })?;
+            let body = store::normalize(&body, space == "global")?;
+            policy::slug(&key.slug)?;
+            let _guard = store::lock(dir, &access)?;
+            store::edit(root, space, &key.slug, if_version.as_deref(), Some(body))?;
             print("Saved.", json!({"ok":true}));
         }
         Delete {
@@ -292,15 +291,8 @@ fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
         } => {
             ensure!(yes, "use --yes to confirm deletion");
             let space = access.space(key.target.scope, Mode::ReadWrite)?;
-            policy::slug(&key.slug)?;
-            store::write(&mut db, dir, &access, |tx| {
-                let count = tx.execute(
-                    "DELETE FROM notes WHERE space=?1 AND slug=?2 AND version=?3",
-                    (space, key.slug, if_version),
-                )?;
-                ensure!(count == 1, "conflict: note changed or missing");
-                Ok(())
-            })?;
+            let _guard = store::lock(dir, &access)?;
+            store::edit(root, space, &key.slug, Some(&if_version), None)?;
             print("Deleted.", json!({"ok":true}));
         }
         Export {
@@ -309,7 +301,7 @@ fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
             target,
         } => {
             let space = access.space(target.scope, Mode::Read)?;
-            transfer::export(&path, markdown, space, store::list(&db, space, None)?)?;
+            transfer::export(&path, markdown, space, load(target.scope)?)?;
             print("Exported.", json!({"ok":true}));
         }
         Import {
@@ -320,28 +312,12 @@ fn notebook(cmd: Action, home: &Path, dir: &Path, as_json: bool) -> Result<()> {
         } => {
             let space = access.space(target.scope, Mode::ReadWrite)?;
             let notes = transfer::load(&path, from, space)?;
-            let fresh = transfer::check(&db, space, notes)?;
-            if !dry_run && !fresh.is_empty() {
-                store::backup(&db, &data)?;
-                store::write(&mut db, dir, &access, |tx| {
-                    for (id, body) in &fresh {
-                        store::save(tx, space, id, body, None, from.name())?;
-                    }
-                    Ok(())
-                })?;
-            }
+            let _guard = (!dry_run).then(|| store::lock(dir, &access)).transpose()?;
+            let count = store::import(root, space, notes, dry_run)?;
             print(
-                &format!("New notes: {} (dry run: {dry_run})", fresh.len()),
-                json!({"new":fresh.len(),"dry_run":dry_run}),
+                &format!("New notes: {count} (dry run: {dry_run})"),
+                json!({"new":count,"dry_run":dry_run}),
             );
-        }
-        Backup { all: true } => {
-            ensure!(
-                access.modes.len() == 2,
-                "backup requires both scopes enabled"
-            );
-            let name = store::backup(&db, &data)?;
-            print(&name, json!({"backup":name}));
         }
         _ => bail!("invalid command"),
     }
