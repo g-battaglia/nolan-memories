@@ -59,6 +59,19 @@ impl Sandbox {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// Enable the private history setting, with an optional interval override.
+    fn history(&self, hours: Option<u32>) {
+        let config = self.0.path().join(".config/nolan-memories/config.toml");
+        let mut settings: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
+        let mut git = toml::Table::new();
+        git.insert("auto_commit".into(), true.into());
+        if let Some(hours) = hours {
+            git.insert("interval_hours".into(), i64::from(hours).into());
+        }
+        settings.insert("git".into(), git.into());
+        fs::write(config, toml::to_string(&settings).unwrap()).unwrap();
+    }
+
     /// Fetch the optimistic concurrency token for an existing note.
     fn version(&self, id: &str) -> String {
         let note: Value = serde_json::from_str(&self.ok(&format!("read {id} --json"), "")).unwrap();
@@ -276,7 +289,7 @@ fn racing_writers_and_revocation() {
 }
 
 /// Configure a temporary repository without consulting user or system Git settings.
-fn git(dir: &Path, args: &str) {
+fn git(dir: &Path, args: &str) -> String {
     let out = Command::new("git")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -291,6 +304,7 @@ fn git(dir: &Path, args: &str) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
 }
 
 /// No setup writes on list, even outside Git. Only a successful first save creates a notebook.
@@ -708,7 +722,160 @@ fn mcp_read_only() {
     assert!(!env.ok("mcp", input).contains("memory_read"));
 }
 
-/// Never create a remote or a commit. Manual changes outrank a stale index.
+/// The first save creates a private snapshot. Manual commits also reset the interval.
+#[test]
+fn automatic_history_interval() {
+    let env = Sandbox::ready();
+    let repo = env.0.path().join(".nolan-memories");
+    env.history(None);
+    env.ok("off global", "");
+    env.ok("on global", "");
+    env.ok("save example", "First");
+    assert_eq!(git(&repo, "log -1 --format=%s"), "Update memories");
+    assert_eq!(git(&repo, "remote"), "");
+    assert_eq!(
+        git(&repo, "ls-tree -r --name-only HEAD"),
+        "projects/manual/sample/MEMORY.md\nprojects/manual/sample/example.md"
+    );
+    git(&repo, "diff --cached --exit-code");
+    env.ok("save other --scope global", "Second");
+    assert_eq!(git(&repo, "rev-list --count HEAD"), "1");
+
+    // A real two-hour-old commit is too recent for the default, but due at one hour.
+    let past = jiff::Timestamp::now().as_second() - 7200;
+    assert!(
+        Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_COMMITTER_DATE", format!("@{past} +0000"))
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Manual"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.ok("save pending", "Third");
+    assert_eq!(git(&repo, "log -1 --format=%s"), "Manual");
+    env.history(Some(1));
+    let version = env.version("example");
+    assert_eq!(
+        git(&repo, "log -1 --format=%s"),
+        "Manual",
+        "reads do not trigger commits"
+    );
+    env.ok(&format!("save example --if-version {version}"), "First");
+    assert_eq!(
+        git(&repo, "log -1 --format=%s"),
+        "Manual",
+        "an identical save is not a write"
+    );
+    env.ok(&format!("delete example --yes --if-version {version}"), "");
+    assert_eq!(git(&repo, "rev-list --count HEAD"), "3");
+    assert_eq!(
+        git(&repo, "ls-tree -r --name-only HEAD"),
+        "global/MEMORY.md\nprojects/manual/sample/MEMORY.md\nprojects/manual/sample/pending.md"
+    );
+    git(&repo, "diff HEAD --exit-code");
+    env.history(Some(0));
+    assert!(!env.run("status", "").status.success());
+}
+
+/// Agent writes use the same local-only history and cannot capture unrelated files or scopes.
+#[test]
+fn automatic_history_scope_and_tools() {
+    let env = Sandbox::ready();
+    let repo = env.0.path().join(".nolan-memories");
+    env.ok("save private --scope global", "Not writable later");
+    env.ok("save original", "Older note");
+    env.ok("access global read", "");
+    env.history(None);
+    let folder = repo.join("projects/manual/sample");
+    fs::write(folder.join("scratch.md"), "Unrelated").unwrap();
+    fs::write(folder.join("other.txt"), "Unrelated").unwrap();
+    let sibling = repo.join("projects/manual/sibling");
+    fs::create_dir(&sibling).unwrap();
+    symlink("../sample/original.md", sibling.join("link.md")).unwrap();
+    let hooks = repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-commit");
+    fs::write(&hook, "#!/bin/sh\ntouch unexpected\n").unwrap();
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let context: Value = serde_json::from_str(&env.ok("context --json", "")).unwrap();
+    let cmd = format!(
+        "tool memory_write --binding {}",
+        context["binding"].as_str().unwrap()
+    );
+    let args = r#"{"scope":"project","id":"topic","action":"save","text":"Decision"}"#;
+    assert!(
+        !env.run(&format!("{cmd} --read-only"), args)
+            .status
+            .success()
+    );
+    assert!(!repo.join(".git/index").exists());
+    assert_eq!(env.ok(&cmd, args), "Saved.\n");
+    assert_eq!(
+        git(&repo, "ls-tree -r --name-only HEAD"),
+        "projects/manual/sample/MEMORY.md\nprojects/manual/sample/original.md\nprojects/manual/sample/topic.md"
+    );
+    assert!(!repo.join("unexpected").exists());
+}
+
+/// Busy, staged or broken repositories must not block a save or pollute the real index.
+#[test]
+fn automatic_history_preserves_user_work() {
+    let env = Sandbox::ready();
+    let repo = env.0.path().join(".nolan-memories");
+    env.history(None);
+    env.ok("init", "");
+    let head = repo.join(".git/refs/heads/main");
+    for marker in ["index.lock", "MERGE_HEAD", "rebase-merge"] {
+        let path = repo.join(".git").join(marker);
+        fs::write(&path, "Busy").unwrap();
+        env.ok(
+            &format!("save busy-{}", marker.to_lowercase().replace('.', "-")),
+            "Still saved",
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Busy");
+        assert!(!head.exists());
+        fs::remove_file(path).unwrap();
+    }
+    git(&repo, "add .gitignore");
+    let index = repo.join(".git/index");
+    let staged = fs::read(&index).unwrap();
+    env.ok("save staged", "Saved with user staging");
+    assert_eq!(fs::read(&index).unwrap(), staged);
+    assert!(!head.exists());
+    git(&repo, "rm --cached -q .gitignore");
+    let clean = fs::read(&index).unwrap();
+    let branch_lock = repo.join(".git/refs/heads/main.lock");
+    fs::write(&branch_lock, "Busy").unwrap();
+    assert_eq!(
+        env.ok("save retry", "Saved despite Git failure"),
+        "Saved.\n"
+    );
+    assert_eq!(fs::read(&index).unwrap(), clean);
+    assert!(!repo.join(".git/index.lock").exists());
+    assert!(!head.exists());
+    fs::remove_file(branch_lock).unwrap();
+    env.ok("save next", "Try again");
+    assert!(
+        git(&repo, "show HEAD:projects/manual/sample/retry.md")
+            .contains("Saved despite Git failure")
+    );
+}
+
+/// By default Git is manual. Manual changes outrank a stale index.
 #[test]
 fn local_git_and_manual_edits() {
     let env = Sandbox::ready();

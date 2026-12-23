@@ -1,5 +1,5 @@
 //! The agent boundary has two operations. Trust and configuration stay with the user.
-use crate::policy::{self, Mode, Scope};
+use crate::policy::{self, Scope};
 use crate::store;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
@@ -80,8 +80,6 @@ pub fn call(
             ensure!(!read_only, "read-only session");
             let request: Change = serde_json::from_value(args)
                 .map_err(|_| anyhow::anyhow!("invalid write arguments"))?;
-            let space = access.space(request.scope, Mode::ReadWrite)?;
-            policy::slug(&request.id)?;
             let body = match (request.action.as_str(), request.text) {
                 ("save", Some(text)) => {
                     Some(store::normalize(&text, request.scope == Scope::Global)?)
@@ -89,9 +87,15 @@ pub fn call(
                 ("remove", None) if request.version.is_some() => None,
                 _ => bail!("save requires text; remove requires a version and no text"),
             };
-            // Recheck the clone and both permissions after writer admission.
-            let _guard = store::lock(dir, &access)?;
-            store::edit(root, space, &request.id, request.version.as_deref(), body)?;
+            store::edit(
+                dir,
+                root,
+                &access,
+                request.scope,
+                &request.id,
+                request.version.as_deref(),
+                body,
+            )?;
             Ok(if request.action == "save" {
                 "Saved."
             } else {

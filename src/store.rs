@@ -1,4 +1,4 @@
-//! Pi-compatible Markdown notebooks. Git tracks files only when the user asks it to.
+//! Pi-compatible Markdown notebooks. Optional Git history follows successful writes.
 use crate::markdown::{self, Metadata};
 use crate::policy::{self, Access, Mode, Scope};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +10,6 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 /// The file is authoritative for global preferences and derived for projects.
@@ -55,15 +54,9 @@ pub fn init(root: &Path) -> Result<()> {
     match root.join(".git").symlink_metadata() {
         Ok(m) => ensure!(m.is_dir(), "unsafe .git directory"),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let status = Command::new("git")
+            let status = policy::local_git()
                 .current_dir(root)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .args(["init", "-q", "--template=", "--initial-branch=main"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
                 .status()?;
             ensure!(
                 status.success(),
@@ -365,13 +358,17 @@ pub fn publish(path: &Path, body: &str, replace: bool) -> Result<()> {
 
 /// Apply one change against the version seen by the caller, including manual edits.
 pub fn edit(
+    config: &Path,
     root: &Path,
-    space: &str,
+    access: &Access,
+    scope: Scope,
     id: &str,
     version: Option<&str>,
     body: Option<String>,
 ) -> Result<()> {
     policy::slug(id)?;
+    let space = access.space(scope, Mode::ReadWrite)?;
+    let _guard = lock(config, access)?;
     let global = space == "global";
     // Failed updates must not create an empty notebook.
     let dir = directory(root, space, version.is_none())?;
@@ -390,6 +387,9 @@ pub fn edit(
             if note.body != body {
                 note.body = body;
                 note.metadata.edited();
+            } else if note.metadata.id.is_some() {
+                // An identical save must not churn the index timestamp or trigger a commit.
+                return Ok(());
             }
         } else {
             next.push(Note {
@@ -408,7 +408,9 @@ pub fn edit(
         }
     }
     next.sort_by(|a, b| a.slug.cmp(&b.slug));
-    persist(&dir, global, &old, &next, false)
+    persist(&dir, global, &old, &next, false)?;
+    crate::history::checkpoint(root, access);
+    Ok(())
 }
 
 /// Check every incoming entry for conflicts before publishing the first file.

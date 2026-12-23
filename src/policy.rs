@@ -45,6 +45,9 @@ pub enum Mode {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Optional local history. Older installations have no Git settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<crate::history::Settings>,
     /// Pause without losing personal preferences.
     pub suspended: bool,
     /// Unspecified scopes are off.
@@ -86,6 +89,9 @@ pub struct Access {
     /// Pin native tool calls to the clone and notebook seen at session start.
     #[serde(skip)]
     pub binding: String,
+    /// Recheck the private commit policy alongside permissions under the writer lock.
+    #[serde(skip)]
+    pub history: Option<crate::history::Settings>,
     /// Private routing information, never included in status.
     #[serde(skip)]
     project: Option<String>,
@@ -225,18 +231,22 @@ pub fn slug(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run only fixed, local Git queries. Never forward a credential-bearing error.
-fn git(args: &[&str]) -> Result<String> {
-    let mut child = Command::new("git")
-        .args(args)
+/// Keep the caller's repository overrides, credentials and global hooks out of Git.
+pub fn local_git() -> Command {
+    let mut command = Command::new("git");
+    command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::null());
+    command
+}
+
+/// Run only fixed, local Git queries. Never forward a credential-bearing error.
+fn git(args: &[&str]) -> Result<String> {
+    let mut child = local_git().args(args).stdout(Stdio::piped()).spawn()?;
     let Some(status) = child.wait_timeout(Duration::from_secs(2))? else {
         let _ = child.kill();
         let _ = child.wait();
@@ -485,6 +495,7 @@ pub fn access(dir: &Path) -> Result<Access> {
     Ok(Access {
         binding: hex(&Sha256::digest(format!("{key}\0{project}"))),
         modes,
+        history: cfg.git,
         project: Some(project),
     })
 }

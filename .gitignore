@@ -6,6 +6,9 @@
 !/pyproject.toml
 !/LICENSE
 !/README.md
+!/docs/
+/docs/*
+!/docs/guide.md
 !/plugins/
 /plugins/**
 !/plugins/**/

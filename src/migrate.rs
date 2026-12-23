@@ -219,6 +219,7 @@ pub fn run(home: &Path, config: &Path, root: &Path, dry_run: bool) -> Result<Rep
             return Err(error.context("migration rolled back"));
         }
         plan.report.backup = Some(backup);
+        crate::history::checkpoint(root, &access);
     }
     Ok(plan.report)
 }

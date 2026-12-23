@@ -1,4 +1,5 @@
 //! Local-first memory for coding agents. The CLI has no network client or daemon.
+mod history;
 mod markdown;
 mod mcp;
 mod migrate;
@@ -448,9 +449,15 @@ fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
                 .read_to_string(&mut body)?;
             ensure!(body.len() as u64 <= store::MAX_NOTE, "note too large");
             let body = store::normalize(&body, space == "global")?;
-            policy::slug(&key.slug)?;
-            let _guard = store::lock(dir, &access)?;
-            store::edit(root, space, &key.slug, if_version.as_deref(), Some(body))?;
+            store::edit(
+                dir,
+                root,
+                &access,
+                key.target.scope,
+                &key.slug,
+                if_version.as_deref(),
+                Some(body),
+            )?;
             print("Saved.", json!({"ok":true}));
         }
         Delete {
@@ -459,9 +466,15 @@ fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
             yes,
         } => {
             ensure!(yes, "use --yes to confirm deletion");
-            let space = access.space(key.target.scope, Mode::ReadWrite)?;
-            let _guard = store::lock(dir, &access)?;
-            store::edit(root, space, &key.slug, Some(&if_version), None)?;
+            store::edit(
+                dir,
+                root,
+                &access,
+                key.target.scope,
+                &key.slug,
+                Some(&if_version),
+                None,
+            )?;
             print("Deleted.", json!({"ok":true}));
         }
         Export {
@@ -483,6 +496,9 @@ fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
             let notes = transfer::load(&path, from, space)?;
             let _guard = (!dry_run).then(|| store::lock(dir, &access)).transpose()?;
             let count = store::import(root, space, notes, dry_run)?;
+            if !dry_run && count > 0 {
+                history::checkpoint(root, &access);
+            }
             print(
                 &format!("New notes: {count} (dry run: {dry_run})"),
                 json!({"new":count,"dry_run":dry_run}),
