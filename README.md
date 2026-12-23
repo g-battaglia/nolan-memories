@@ -102,7 +102,59 @@ For other MCP clients, launch `nolan mcp` in the project directory, or `nolan mc
         └── release.md
 ```
 
-Edit topic files directly in your favorite editor. Nolan searches their current contents and refreshes the project index on writes. Only the global `MEMORY.md` is a source file. Finish manual edits before concurrent changes or Git operations.
+Every project `MEMORY.md` is a generated Markdown index. Its YAML front matter records the scope, generation time and number of notes. Each bullet links to the actual note and previews its first line:
+
+```markdown
+---
+nolan: 1
+scope: project
+generated_at: 2026-03-08T10:00:00Z
+note_count: 1
+---
+# Project memory
+
+- [pagination](pagination.md) — Use cursors for pagination.
+```
+
+Open `pagination.md` to see its history alongside the text. Nolan, not the model, manages the header. Dates are UTC.
+
+```markdown
+---
+nolan: 1
+scope: project
+slug: pagination
+id: 019ca833-7c80-76b8-87d1-f4941ca21c52
+created_at: 2026-03-01T09:00:00Z
+updated_at: 2026-03-08T10:00:00Z
+update_count: 1
+read_count: 7
+last_read_at: 2026-03-11T15:30:00Z
+---
+Use cursors for pagination.
+New records can shift page numbers during a sync.
+```
+
+`id` in the YAML is an automatically assigned UUIDv7. It stays with the note across reads, edits and exports. It is not a version token. Filenames, links, CLI commands and the `id` argument of `memory_read` and `memory_write` still use the short **slug**. JSON results expose the UUID as `metadata.id`.
+
+Global preferences stay in `global/MEMORY.md`. The bullets link to `## slug` headings in the same file, and the YAML `notes` map holds separate dates and counters for each section.
+
+- **Reads** count full retrievals by ID through `nolan read` or `memory_read` (including opening a note in Pi). This measures retrieval, not whether the model relied on a note. Previews, searches, startup context, exports and failed lookups do not count. A new note starts at zero with `last_read_at: null`.
+- **Updates** count changes to the body saved through Nolan, not creation, identical saves or reads. Reading updates the Markdown file in Git but does not change `updated_at` or invalidate an edit token. To inspect usage without incrementing it, run `nolan list --scope project --json` or `nolan list --scope global --json`.
+- **Read-only** scopes, `nolan mcp --read-only` and restricted sessions in the bundled Pi and OpenCode adapters never update counters. A standard MCP connection cannot infer a host's plan mode; use `--read-only` when no file changes are allowed.
+- **Existing notes** need no bulk migration. Plain Markdown remains readable. Nolan adds the header on a counted read or content update, using the old file's timestamps where available. Prior usage is unknown. The project index is rebuilt on note writes, not reads. Older clients that do not understand these headers should not share the updated archive.
+
+### Upgrade an existing archive
+
+Update the CLI and adapters first. Close any old MCP sessions and pause manual edits or Git sync. To upgrade all existing notes, including restored and manual projects, run:
+
+```sh
+nolan migrate --dry-run   # Preview the number of notes, new IDs and files
+nolan migrate             # Back up changed originals, apply and verify
+```
+
+This explicit CLI operation covers **every notebook in each writable scope**, not just the current project. Disabled and read-only scopes are skipped. The private backup is under `~/.local/share/nolan-memories/backups/`, outside the Git archive. Migration preserves existing timestamps and counters, checks for duplicate UUIDs and verifies contents after writing. Running it again on an unchanged archive writes nothing. The UUID timestamp records ID assignment, not the original creation date of a migrated note.
+
+Edit the body directly in your favorite editor. Nolan searches current text, not the generated index or metadata. External edits are not counted. Keep the generated YAML and link list intact, and finish manual edits before concurrent reads, changes or Git operations.
 
 The notebook travels with you. **Permissions stay on the machine.** Settings, clone bindings and locks live separately in `~/.config/nolan-memories/`.
 
@@ -140,7 +192,7 @@ Replace `VERSION` with the latest token. Stale edits fail. To delete a note, use
 <details>
 <summary>Note limits, import and export</summary>
 
-Use slugs of 1–64 lowercase letters, digits, `-` or `_`, beginning with a letter or digit. `memory` is reserved for the index. Global notes share 4 KiB. Projects hold up to 256 notes of 16 KiB each. Context previews show up to 160 characters from the first line within an 8 KiB project index.
+Use slugs of 1–64 lowercase letters, digits, `-` or `_`, beginning with a letter or digit. `memory` is reserved for the index. Global sections share 4 KiB. Projects hold up to 256 notes of 16 KiB each. Generated headers and link lists do not consume those body limits. Context previews show up to 160 characters from the first line within an 8 KiB project index.
 
 ```sh
 nolan export ~/project-notes.json
@@ -149,7 +201,7 @@ nolan import ~/project-notes.json --dry-run
 nolan import ~/project-notes --from markdown --dry-run
 ```
 
-Import and export operate on the selected notebook. Add `--scope global` for personal preferences. Remove `--dry-run` to import. Identical notes are skipped and conflicts are checked before writing. Files are replaced atomically, not as one batch. Retry an interrupted import.
+Import and export operate on the selected notebook. Add `--scope global` for personal preferences. Remove `--dry-run` to import. JSON and Markdown exports preserve dates and counters. Identical bodies are skipped without resetting local usage, and conflicts are checked before writing. Files are replaced atomically, not as one batch. Retry an interrupted import.
 
 </details>
 

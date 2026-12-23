@@ -66,6 +66,17 @@ impl Sandbox {
     }
 }
 
+/// Inspect the real Markdown, not the CLI's in-memory representation of a note.
+fn document(path: &Path) -> (Value, String) {
+    let raw = fs::read_to_string(path).unwrap();
+    let (yaml, body) = raw
+        .strip_prefix("---\n")
+        .unwrap()
+        .split_once("\n---\n")
+        .unwrap();
+    (serde_yaml_ng::from_str(yaml).unwrap(), body.to_owned())
+}
+
 /// Dotfiles links can point inside HOME, but never redirect the private notebook.
 #[test]
 fn private_config_in_linked_dotfiles() {
@@ -497,19 +508,19 @@ fn portable_import_and_export() {
     assert!(!env.run("import pi --from pi", "").status.success());
     assert_eq!(env.ok("list --scope project", ""), "topic: café\n");
     let repo = root.join(".nolan-memories");
+    let (global, body) = document(&repo.join("global/MEMORY.md"));
+    assert_eq!(global["scope"], "global");
     assert_eq!(
-        fs::read_to_string(repo.join("global/MEMORY.md")).unwrap(),
-        "## style\nClear answers.\n"
+        body,
+        "# Global memory\n\n- [style](#style)\n\n## style\nClear answers.\n"
     );
     let project = repo.join("projects/manual/sample");
-    assert_eq!(
-        fs::read_to_string(project.join("MEMORY.md")).unwrap(),
-        "topic: café\n"
-    );
-    assert_eq!(
-        fs::read_to_string(project.join("topic.md")).unwrap(),
-        "café\n"
-    );
+    let (index, links) = document(&project.join("MEMORY.md"));
+    assert_eq!(index["note_count"], 1);
+    assert_eq!(links, "# Project memory\n\n- [topic](topic.md) — café\n");
+    let original = document(&project.join("topic.md"));
+    assert_eq!(original.1, "café\n");
+    assert_eq!(document(&root.join("notes/topic.md")), original);
     assert!(!root.join(".local/share/nolan-memories").exists());
 }
 
@@ -744,9 +755,17 @@ fn local_git_and_manual_edits() {
             .success()
     );
     env.ok("save second", "another");
+    let (index, links) = document(&folder.join("MEMORY.md"));
+    assert_eq!(index["scope"], "project");
+    assert_eq!(index["note_count"], 2);
+    assert!(index["generated_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(
+        links,
+        "# Project memory\n\n- [example](example.md) — Edited by hand\n- [second](second.md) — another\n"
+    );
     assert_eq!(
         env.ok("list --scope project", ""),
-        fs::read_to_string(folder.join("MEMORY.md")).unwrap()
+        "example: Edited by hand\nsecond: another\n"
     );
     assert!(!env.run("explore", "").status.success());
 }
@@ -770,14 +789,299 @@ fn global_sections_preserve_siblings_and_detect_edits() {
         .success()
     );
     let global = env.0.path().join(".nolan-memories/global/MEMORY.md");
+    let (header, body) = document(&global);
+    assert_eq!(header["notes"]["one"]["read_count"], 1);
+    assert_eq!(header["notes"]["two"]["read_count"], 0);
     assert_eq!(
-        fs::read_to_string(&global).unwrap(),
-        "## one\nfirst\n\n## two\nsecond\n"
+        body,
+        "# Global memory\n\n- [one](#one)\n- [two](#two)\n\n## one\nfirst\n\n## two\nsecond\n"
     );
     fs::write(global, "## one\nfirst\n## one\nambiguous\n").unwrap();
     assert!(!env.run("list --scope global", "").status.success());
     env.ok("save local", "project unaffected");
     assert!(env.ok("context", "").contains("project unaffected"));
+}
+
+/// Full recalls count once; previews and metadata-only writes cannot invalidate an edit token.
+#[test]
+fn automatic_usage_and_revisions() {
+    let env = Sandbox::ready();
+    let dir = env.0.path().join(".nolan-memories/projects/manual/sample");
+    let file = dir.join("decision.md");
+    env.ok("save decision", "First line\nExtra detail");
+    let (initial, body) = document(&file);
+    assert_eq!(body, "First line\nExtra detail\n");
+    assert_eq!(initial["slug"], "decision");
+    let id = uuid::Uuid::parse_str(initial["id"].as_str().unwrap()).unwrap();
+    assert_eq!(id.get_version_num(), 7);
+    assert_eq!(initial["scope"], "project");
+    assert_eq!(initial["read_count"], 0);
+    assert_eq!(initial["update_count"], 0);
+    assert!(initial["last_read_at"].is_null());
+    assert!(initial["created_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(initial["created_at"], initial["updated_at"]);
+    assert_eq!(env.ok("list --scope project", ""), "decision: First line\n");
+    assert!(env.ok("search read_count", "").is_empty());
+    assert!(!env.ok("context", "").contains("created_at"));
+    env.ok("export backup.json", "");
+    assert!(!env.run("read missing", "").status.success());
+    assert_eq!(document(&file).0, initial);
+
+    let version = env.version("decision");
+    let context: Value = serde_json::from_str(&env.ok("context --json", "")).unwrap();
+    let tool = format!(
+        "tool memory_read --binding {}",
+        context["binding"].as_str().unwrap()
+    );
+    env.ok(&tool, r#"{"scope":"project","query":"detail"}"#);
+    let args = r#"{"scope":"project","id":"decision"}"#;
+    let reply: Value = serde_json::from_str(&env.ok(&tool, args)).unwrap();
+    assert_eq!(reply["version"], version);
+    assert_eq!(reply["body"], "First line\nExtra detail");
+    assert_eq!(reply["metadata"]["read_count"], 2);
+    let (read, contents) = document(&file);
+    assert_eq!(contents, body);
+    assert_eq!(read["read_count"], 2);
+    assert!(read["last_read_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(read["updated_at"], initial["updated_at"]);
+    let save = format!("save decision --if-version {version}");
+    env.ok(&save, &body);
+    assert_eq!(document(&file).0, read);
+    env.ok(&save, "Changed");
+    let (edited, _) = document(&file);
+    assert_eq!(edited["id"], initial["id"]);
+    assert_eq!(edited["update_count"], 1);
+    assert_eq!(edited["read_count"], 2);
+    assert_eq!(edited["created_at"], initial["created_at"]);
+    assert_eq!(edited["last_read_at"], read["last_read_at"]);
+    assert!(!env.run(&save, "stale").status.success());
+    assert_eq!(document(&file).0, edited);
+    let token = env.version("decision");
+    env.ok(&format!("delete decision --if-version {token} --yes"), "");
+    let (index, links) = document(&dir.join("MEMORY.md"));
+    assert_eq!(index["note_count"], 0);
+    assert!(!links.contains("decision"));
+}
+
+/// The lock makes independent CLI processes contribute exactly one read each.
+#[test]
+fn concurrent_recalls_preserve_content_tokens() {
+    let env = Sandbox::ready();
+    for scope in ["project", "global"] {
+        env.ok(&format!("save topic --scope {scope}"), "Original");
+        let cmd = format!("read topic --scope {scope} --json");
+        let versions = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..5).map(|_| s.spawn(|| env.ok(&cmd, ""))).collect();
+            calls
+                .into_iter()
+                .map(|c| serde_json::from_str::<Value>(&c.join().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            versions
+                .iter()
+                .all(|note| note["version"] == versions[0]["version"])
+        );
+        let version = versions[0]["version"].as_str().unwrap();
+        env.ok(
+            &format!("save topic --scope {scope} --if-version {version}"),
+            "Updated",
+        );
+        let list: Value =
+            serde_json::from_str(&env.ok(&format!("list --scope {scope} --json"), "")).unwrap();
+        assert_eq!(list[0]["metadata"]["read_count"], 5);
+        assert_eq!(list[0]["metadata"]["update_count"], 1);
+    }
+}
+
+/// Old notes upgrade lazily; restricted reads never migrate files or touch their counters.
+#[test]
+fn legacy_markdown_and_read_only_recalls() {
+    let env = Sandbox::ready();
+    env.ok("save sibling", "Unrelated");
+    let file = env
+        .0
+        .path()
+        .join(".nolan-memories/projects/manual/sample/legacy.md");
+    let body = "---\r\ntitle: Existing YAML\r\n---\r\n\r\nA manual note.  \r\n";
+    fs::write(&file, body).unwrap();
+    env.ok("access project read", "");
+    let version = env.version("legacy");
+    assert_eq!(fs::read_to_string(&file).unwrap(), body);
+    env.ok("access project read-write", "");
+    let requests = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_read","arguments":{"scope":"project","id":"legacy"}}}
+"#;
+    assert!(
+        env.ok("mcp --read-only", requests)
+            .contains("A manual note")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), body);
+    assert!(env.ok("mcp", requests).contains("A manual note"));
+    let (header, restored) = document(&file);
+    assert_eq!(header["read_count"], 1);
+    assert_eq!(restored, body);
+    assert_eq!(version, env.version("legacy"));
+    assert_eq!(document(&file).0["read_count"], 2);
+    let malformed = "---\nnolan: 1\nread_count: not-a-number\n---\nPrivate body\n";
+    fs::write(&file, malformed).unwrap();
+    assert!(!env.run("read legacy", "").status.success());
+    assert_eq!(fs::read_to_string(&file).unwrap(), malformed);
+}
+
+/// Global migration keeps the source sections and tracks each heading independently.
+#[test]
+fn legacy_global_recall_preserves_siblings() {
+    let env = Sandbox::ready();
+    env.ok("save first --scope global", "Temporary");
+    let path = env.0.path().join(".nolan-memories/global/MEMORY.md");
+    let sections = "## first\r\nOne\r\n\r\n## second\r\nTwo\r\n";
+    fs::write(&path, format!("\n{sections}")).unwrap();
+    let token = env.version("first --scope global");
+    assert_eq!(token, env.version("second --scope global"));
+    let (header, body) = document(&path);
+    assert!(body.ends_with(sections));
+    assert_eq!(header["notes"]["first"]["read_count"], 1);
+    assert_eq!(header["notes"]["second"]["read_count"], 1);
+    env.ok(
+        &format!("save first --scope global --if-version {token}"),
+        "Changed",
+    );
+    let (updated, _) = document(&path);
+    assert_eq!(updated["notes"]["second"], header["notes"]["second"]);
+    assert_eq!(updated["notes"]["first"]["update_count"], 1);
+    let before = fs::read(&path).unwrap();
+    assert!(!env.run("read missing --scope global", "").status.success());
+    env.ok("access global read", "");
+    env.ok("read first --scope global", "");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+/// Model-supplied text cannot set counters; restoring an archive preserves history.
+#[test]
+fn metadata_round_trip_and_body_isolation() {
+    let env = Sandbox::ready();
+    let body = "---\nnolan: 1\nread_count: 900\n---\nThis is just text.";
+    env.ok("save demo", body);
+    let note: Value = serde_json::from_str(&env.ok("read demo --json", "")).unwrap();
+    assert_eq!(note["metadata"]["read_count"], 1);
+    assert_eq!(note["body"], body);
+    env.ok("export backup.json", "");
+    env.ok("export backup --markdown", "");
+    for source in ["backup.json", "backup --from markdown"] {
+        let version = env.version("demo");
+        env.ok(&format!("delete demo --if-version {version} --yes"), "");
+        env.ok(&format!("import {source}"), "");
+        let list: Value = serde_json::from_str(&env.ok("list --scope project --json", "")).unwrap();
+        assert_eq!(list[0]["metadata"], note["metadata"]);
+    }
+    let large = "x".repeat(16 * 1024 - 1);
+    env.ok("save large", &large);
+    let note: Value = serde_json::from_str(&env.ok("read large --json", "")).unwrap();
+    assert_eq!(note["body"], large);
+}
+
+/// An upgrade is archive-wide, preserves original bytes and assigns each logical note one UUID.
+#[test]
+fn migrate_archive_with_verified_backup() {
+    let env = Sandbox::ready();
+    env.ok("init", "");
+    let home = env.0.path();
+    let root = home.join(".nolan-memories");
+    let global = root.join("global/MEMORY.md");
+    let project = root.join("projects/manual/sample");
+    let other = root.join("projects/example.org/group/repo");
+    for dir in [root.join("global"), project.clone(), other.clone()] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let sections = "## shared\r\nFirst\r\n\r\n## second\r\nOther\r\n";
+    let body = "Plain text  \r\n\r\nKeep this formatting.\r\n";
+    let draft = "---\nnolan: 1\nscope: project\nid: shared\ncreated_at: 2025-01-01T00:00:00Z\nupdated_at: 2025-01-02T00:00:00Z\nupdate_count: 2\nread_count: 17\nlast_read_at: 2025-02-01T00:00:00Z\n---\nOld draft\n";
+    fs::write(&global, sections).unwrap();
+    fs::write(project.join("shared.md"), body).unwrap();
+    fs::write(project.join("MEMORY.md"), "Stale index").unwrap();
+    fs::write(other.join("shared.md"), draft).unwrap();
+    let preview: Value = serde_json::from_str(&env.ok("migrate --dry-run --json", "")).unwrap();
+    assert_eq!(preview["notes"], 4);
+    assert_eq!(preview["new_ids"], 4);
+    assert_eq!(preview["projects"], 2);
+    assert_eq!(preview["files"], 5);
+    assert!(!home.join(".local/share/nolan-memories").exists());
+    assert_eq!(fs::read_to_string(&global).unwrap(), sections);
+    assert_eq!(fs::read_to_string(project.join("shared.md")).unwrap(), body);
+    let result: Value = serde_json::from_str(&env.ok("migrate --json", "")).unwrap();
+    let backup = Path::new(result["backup"].as_str().unwrap());
+    assert!(
+        backup.starts_with(
+            home.canonicalize()
+                .unwrap()
+                .join(".local/share/nolan-memories/backups")
+        )
+    );
+    assert_eq!(
+        fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read_to_string(backup.join("global/MEMORY.md")).unwrap(),
+        sections
+    );
+    assert_eq!(
+        fs::read_to_string(backup.join("projects/manual/sample/shared.md")).unwrap(),
+        body
+    );
+    let (header, text) = document(&global);
+    assert!(text.ends_with(sections));
+    let (a, text) = document(&project.join("shared.md"));
+    assert_eq!(text, body);
+    let (b, text) = document(&other.join("shared.md"));
+    assert_eq!(text, "Old draft\n");
+    assert_eq!(b["read_count"], 17);
+    assert_eq!(b["update_count"], 2);
+    assert_eq!(b["last_read_at"], "2025-02-01T00:00:00Z");
+    assert_eq!(a["read_count"], 0);
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in [
+        &header["notes"]["shared"],
+        &header["notes"]["second"],
+        &a,
+        &b,
+    ] {
+        let id = uuid::Uuid::parse_str(entry["id"].as_str().unwrap()).unwrap();
+        assert_eq!(id.get_version_num(), 7);
+        assert!(ids.insert(id));
+    }
+    let index = project.join("MEMORY.md");
+    assert!(document(&index).1.contains("[shared](shared.md)"));
+    assert!(other.join("MEMORY.md").is_file());
+    let before = fs::read(&index).unwrap();
+    let repeat: Value = serde_json::from_str(&env.ok("migrate --json", "")).unwrap();
+    assert_eq!(repeat["files"], 0);
+    assert_eq!(repeat["new_ids"], 0);
+    assert!(repeat["backup"].is_null());
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert_eq!(document(&project.join("shared.md")).0, a);
+}
+
+/// An unsafe file must abort the entire preflight, and restrictions also apply to maintenance.
+#[test]
+fn migrate_respects_access_and_validates_before_writing() {
+    let env = Sandbox::ready();
+    env.ok("save example", "Old");
+    let root = env.0.path().join(".nolan-memories");
+    let project = root.join("projects/manual/sample/example.md");
+    fs::write(&project, "Plain").unwrap();
+    let broken = root.join("projects/manual/z");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("invalid.md"), "---\nnolan: 1\n").unwrap();
+    assert!(!env.run("migrate", "").status.success());
+    assert_eq!(fs::read_to_string(&project).unwrap(), "Plain");
+    env.ok("access project read", "");
+    let report: Value = serde_json::from_str(&env.ok("migrate --json", "")).unwrap();
+    assert_eq!(report["projects"], 0);
+    assert_eq!(fs::read_to_string(&project).unwrap(), "Plain");
+    env.ok("off", "");
+    assert!(!env.run("migrate", "").status.success());
 }
 
 /// Refuse symlinked storage, including a project replaced after trust was granted.

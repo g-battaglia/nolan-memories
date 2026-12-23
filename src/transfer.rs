@@ -1,6 +1,7 @@
 //! Portable notes. Permissions and local clone bindings never leave the machine.
 use crate::{
-    policy,
+    markdown, policy,
+    policy::Scope,
     store::{self, Note},
 };
 use anyhow::{Result, ensure};
@@ -39,6 +40,11 @@ struct Archive {
 pub fn export(path: &Path, markdown: bool, space: &str, notes: Vec<Note>) -> Result<()> {
     if markdown {
         fs::DirBuilder::new().mode(0o700).create(path)?;
+        let scope = if space == "global" {
+            Scope::Global
+        } else {
+            Scope::Project
+        };
         for note in notes {
             policy::slug(&note.slug)?;
             let mut file = fs::OpenOptions::new()
@@ -46,7 +52,8 @@ pub fn export(path: &Path, markdown: bool, space: &str, notes: Vec<Note>) -> Res
                 .write(true)
                 .mode(0o600)
                 .open(path.join(format!("{}.md", note.slug)))?;
-            writeln!(file, "{}", note.body)?;
+            let text = markdown::topic(&note, scope, &format!("{}\n", note.body))?;
+            file.write_all(text.as_bytes())?;
         }
     } else {
         let parent = path

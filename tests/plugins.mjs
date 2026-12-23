@@ -82,6 +82,7 @@ test('Pi: tool lifecycle, transient prefix, plan/review, menu and live revocatio
   restrict({ source: 'review', active: true });
   restrict({ source: 'plan', active: false });
   assert.deepEqual(active, ['read', 'memory_read']);
+  assert.equal(JSON.parse(await read(topic)).metadata.read_count, 0, 'review is strictly read-only');
   await assert.rejects(write({ ...save, id: 'blocked' }));
   restrict({ source: 'review', active: false });
   branch.push({ type: 'custom', customType: 'pi-plan', data: { enabled: true } });
@@ -115,6 +116,7 @@ test('Pi: tool lifecycle, transient prefix, plan/review, menu and live revocatio
   ctx.ui.notify = message => notices.push(message);
   await commands.memory.handler('', ctx);
   assert.deepEqual(notices, [save.text]);
+  assert.equal(JSON.parse(cli('list', '--scope', 'project', '--json'))[0].metadata.read_count, 1, 'browsing opens the selected note once');
   assert.deepEqual(screens[0], ['Disable global', 'Disable project', 'Browse global', 'Browse project']);
   menu.push('Disable project');
   await commands.memory.handler('', ctx);
@@ -151,7 +153,9 @@ test('OpenCode: main session only, native tools, Build permissions and revocatio
   assert.match(await projectContext(), /release/);
   ctx.agent = 'plan';
   await assert.rejects(write({ ...save, id: 'blocked' }));
-  assert.match(await read(topic), /literal/);
+  assert.equal(JSON.parse(await read(topic)).metadata.read_count, 0, 'plan cannot update usage');
+  ctx.agent = 'build';
+  assert.equal(JSON.parse(await read(topic)).metadata.read_count, 1);
   session.parentID = 'parent';
   assert.equal(await projectContext(), '');
   await assert.rejects(read(topic));

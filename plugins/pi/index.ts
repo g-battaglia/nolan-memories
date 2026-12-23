@@ -133,10 +133,14 @@ export default function nolan(pi: ExtensionAPI): void {
     if (write && (restrictions.size || live.modes[input.scope] !== "read-write")) throw new Error("Read-only memory");
     const controller = new AbortController();
     const abort = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    if (write) pendingWrites.add(controller);
+    // A full recall may persist usage. Treat it as pending until the host restricts writes.
+    const readOnly = restrictions.size > 0 || !pi.getActiveTools().includes("memory_write");
+    const argv = ["tool", name, "--binding", live.binding];
+    if (readOnly) argv.push("--read-only");
+    else pendingWrites.add(controller);
     try {
       abort.throwIfAborted();
-      const text = await run(ctx.cwd, ["tool", name, "--binding", live.binding], input, abort);
+      const text = await run(ctx.cwd, argv, input, abort);
       if (current(ctx)?.binding !== live.binding) throw new Error("Memory session changed");
       return text;
     } finally { pendingWrites.delete(controller); }

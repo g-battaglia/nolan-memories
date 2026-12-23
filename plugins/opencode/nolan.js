@@ -34,7 +34,10 @@ export const NolanMemories = async ({ client, directory }) => {
       if (ctx.agent !== 'build') throw new Error('Memory is read-only outside Build.');
       await ctx.ask({ permission: name, patterns: [`${args.scope}:${args.id}`], always: [], metadata: { action: args.action } });
     }
-    return run(directory, ['tool', name, '--binding', binding], args, ctx.abort);
+    // Outside Build even a full recall must leave the notebook untouched.
+    const argv = ['tool', name, '--binding', binding];
+    if (ctx.agent !== 'build') argv.push('--read-only');
+    return run(directory, argv, args, ctx.abort);
   }
 
   return {

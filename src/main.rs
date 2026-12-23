@@ -1,5 +1,7 @@
 //! Local-first memory for coding agents. The CLI has no network client or daemon.
+mod markdown;
 mod mcp;
+mod migrate;
 mod policy;
 mod store;
 mod tools;
@@ -152,6 +154,12 @@ enum Action {
         #[command(flatten)]
         target: Target,
     },
+    /// Upgrade every writable notebook in the archive, backing up changed files first.
+    Migrate {
+        /// Validate and count changes without writing notes or backups.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Serve scoped memory tools to a local MCP client over stdio.
     Mcp {
         /// Never expose or execute writes, regardless of notebook permissions.
@@ -166,6 +174,9 @@ enum Action {
         /// Notebook fingerprint from context --json, not a path.
         #[arg(long)]
         binding: String,
+        /// Suppress writes, including recall counters, for restricted host sessions.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Handle a local client startup or permission event on stdin.
     #[command(hide = true)]
@@ -210,10 +221,29 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
                 json!({"ok":true}),
             );
         }
+        Migrate { dry_run } => {
+            let report = migrate::run(home, dir, &root, dry_run)?;
+            if cli.json {
+                println!("{}", json!(report));
+            } else {
+                let label = if dry_run { "Preview" } else { "Verified" };
+                println!(
+                    "{label}: {} notes, {} projects, {} new IDs, {} file changes.",
+                    report.notes, report.projects, report.new_ids, report.files
+                );
+                if let Some(path) = report.backup {
+                    println!("Backup: {}", path.display());
+                }
+            }
+        }
         Mcp { read_only } => return mcp::serve(dir, &root, read_only),
-        Tool { name, binding } => {
+        Tool {
+            name,
+            binding,
+            read_only,
+        } => {
             let args = tools::input()?;
-            let result = tools::call(dir, &root, &binding, &name, args, false)?;
+            let result = tools::call(dir, &root, &binding, &name, args, read_only)?;
             print(&result, json!({"text":result}));
         }
         Hook => return tools::hook(dir, &root),
@@ -365,12 +395,12 @@ fn overview(root: &Path, access: &policy::Access, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Keep the scoped JSON format stable for scripts and native integrations.
+/// Expose usage for inspection without counting a summary as a recall.
 fn show_index(as_json: bool, notes: &[store::Note]) {
     if as_json {
         let entries: Vec<_> = notes
             .iter()
-            .map(|n| json!({"slug":n.slug,"summary":n.summary()}))
+            .map(|n| json!({"slug":n.slug,"summary":n.summary(),"metadata":n.metadata}))
             .collect();
         println!("{}", json!(entries));
     } else {
@@ -404,10 +434,7 @@ fn notebook(cmd: Action, dir: &Path, root: &Path, as_json: bool) -> Result<()> {
             show_index(as_json, &notes);
         }
         Read(key) => {
-            let note = load(key.target.scope)?
-                .into_iter()
-                .find(|n| n.slug == key.slug)
-                .context("note not found")?;
+            let note = store::recall(dir, root, &access, key.target.scope, &key.slug, false)?;
             print(
                 &format!("{} [{}]\n{}", note.slug, note.version, note.body),
                 json!(note),

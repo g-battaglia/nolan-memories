@@ -1,7 +1,7 @@
 //! The agent boundary has two operations. Trust and configuration stay with the user.
 use crate::policy::{self, Mode, Scope};
 use crate::store;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io::Read, path::Path};
@@ -60,16 +60,12 @@ pub fn call(
         "memory_read" => {
             let request: Lookup = serde_json::from_value(args)
                 .map_err(|_| anyhow::anyhow!("invalid read arguments"))?;
-            let mut notes = store::load(root, &access, request.scope)?;
             if let Some(id) = request.id {
                 ensure!(request.query.is_none(), "use either id or query");
-                policy::slug(&id)?;
-                let note = notes
-                    .iter()
-                    .find(|n| n.slug == id)
-                    .context("note not found")?;
-                return Ok(serde_json::to_string(note)?);
+                let note = store::recall(dir, root, &access, request.scope, &id, read_only)?;
+                return Ok(serde_json::to_string(&note)?);
             }
+            let mut notes = store::load(root, &access, request.scope)?;
             if let Some(query) = request.query {
                 ensure!(query.chars().count() <= 256, "query too long");
                 store::search(&mut notes, &query)?;

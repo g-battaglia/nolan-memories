@@ -1,4 +1,5 @@
 //! Pi-compatible Markdown notebooks. Git tracks files only when the user asks it to.
+use crate::markdown::{self, Metadata};
 use crate::policy::{self, Access, Mode, Scope};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -13,12 +14,12 @@ use std::{
 };
 
 /// The file is authoritative for global preferences and derived for projects.
-const INDEX: &str = "MEMORY.md";
-/// Maximum UTF-8 bytes in a project file, including the final newline.
+pub const INDEX: &str = "MEMORY.md";
+/// Maximum UTF-8 bytes in a project body, including the final newline.
 pub const MAX_NOTE: u64 = 16 * 1024;
 
-/// The version is derived at read time. No metadata is embedded in Markdown.
-#[derive(Serialize, Deserialize)]
+/// Content and program-managed history are kept separate at the tool boundary.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Note {
     /// Portable filename or global section name.
     pub slug: String,
@@ -26,6 +27,9 @@ pub struct Note {
     pub body: String,
     /// Optimistic concurrency token for the source file.
     pub version: String,
+    /// Original JSON archives predate front matter and acquire fresh metadata on import.
+    #[serde(default)]
+    pub metadata: Metadata,
 }
 
 impl Note {
@@ -147,21 +151,70 @@ pub fn normalize(body: &str, global: bool) -> Result<String> {
     Ok(body.to_owned())
 }
 
-/// Replacing a file or editing it manually invalidates a prior read.
-fn source(path: &Path, max: u64) -> Result<(String, String)> {
-    let meta = path.symlink_metadata()?;
-    let raw = policy::text(path, max)?;
+/// Hash content and its generation, not inode or ctime: each recall replaces the file.
+fn revision(body: &str, notes: &[Note]) -> Result<String> {
     let mut hash = Sha256::new();
-    hash.update(meta.ino().to_le_bytes());
-    hash.update(meta.ctime().to_le_bytes());
-    hash.update(meta.ctime_nsec().to_le_bytes());
-    hash.update(raw.as_bytes());
-    Ok((raw, policy::hex(&hash.finalize())))
+    for note in notes {
+        hash.update(serde_json::to_vec(&(&note.slug, note.metadata.revision()))?);
+    }
+    hash.update(body.as_bytes());
+    Ok(policy::hex(&hash.finalize()))
 }
 
-/// Parse Pi's global Markdown without discarding malformed or duplicate sections.
-pub fn global(path: &Path) -> Result<Vec<Note>> {
-    let (text, version) = source(path, 4096)?;
+/// Count only explicit, successful full reads. Lists, snapshots and exports never call this.
+pub fn recall(
+    config: &Path,
+    root: &Path,
+    access: &Access,
+    scope: Scope,
+    id: &str,
+    read_only: bool,
+) -> Result<Note> {
+    policy::slug(id)?;
+    let space = access.space(scope, Mode::Read)?;
+    let track = !read_only && access.modes.get(&scope) == Some(&Mode::ReadWrite);
+    // Read under the same lock as edits, so a counter cannot overwrite a concurrent save.
+    let _guard = track.then(|| lock(config, access)).transpose()?;
+    let dir = directory(root, space, false)?;
+    let path = match scope {
+        Scope::Global => dir.join(INDEX),
+        Scope::Project => dir.join(format!("{id}.md")),
+    };
+    ensure!(path.try_exists()?, "note not found");
+    if scope == Scope::Project {
+        return topic(&path, id, track);
+    }
+    global(&path, track.then_some(id))?
+        .into_iter()
+        .find(|note| note.slug == id)
+        .context("note not found")
+}
+
+/// Load just one topic; a usage-only update preserves even manually edited body whitespace.
+fn topic(path: &Path, id: &str, track: bool) -> Result<Note> {
+    let raw = policy::text(path, MAX_NOTE + markdown::TOPIC_OVERHEAD)?;
+    let (metadata, body) = markdown::parse_topic(path, &raw)?;
+    ensure!(body.len() as u64 <= MAX_NOTE, "oversized note");
+    let mut note = Note {
+        slug: id.to_owned(),
+        body: normalize(body, false)?,
+        version: String::new(),
+        metadata,
+    };
+    note.version = revision(body, std::slice::from_ref(&note))?;
+    if track {
+        note.metadata.identify();
+        note.metadata.recalled();
+        publish(path, &markdown::topic(&note, Scope::Project, body)?, true)?;
+    }
+    Ok(note)
+}
+
+/// Parse all sections before recording a recall so malformed siblings are never discarded.
+fn global(path: &Path, recall_id: Option<&str>) -> Result<Vec<Note>> {
+    let raw = policy::text(path, 4096 + markdown::GLOBAL_OVERHEAD)?;
+    let (mut history, text) = markdown::parse_global(&raw)?;
+    ensure!(text.len() <= 4096, "global notebook full");
     let mut notes = Vec::<Note>::new();
     for line in text.trim().lines() {
         if let Some(id) = line.strip_prefix("## ") {
@@ -173,7 +226,11 @@ pub fn global(path: &Path) -> Result<Vec<Note>> {
             notes.push(Note {
                 slug: id.to_owned(),
                 body: String::new(),
-                version: version.clone(),
+                version: String::new(),
+                metadata: match history.remove(id) {
+                    Some(metadata) => metadata,
+                    None => Metadata::legacy(path)?,
+                },
             });
         } else {
             let note = notes
@@ -183,8 +240,25 @@ pub fn global(path: &Path) -> Result<Vec<Note>> {
             note.body.push('\n');
         }
     }
+    // A legacy file may have blank lines before the first heading. The generated
+    // table of contents absorbs those lines without changing the note revision.
+    let version = revision(text.trim_start(), &notes)?;
     for note in &mut notes {
         note.body = normalize(&note.body, true)?;
+        note.version.clone_from(&version);
+    }
+    if let Some(id) = recall_id {
+        for note in &mut notes {
+            note.metadata.identify();
+        }
+        let note = notes
+            .iter_mut()
+            .find(|note| note.slug == id)
+            .context("note not found")?;
+        note.metadata.recalled();
+        let mut document = markdown::index(&notes, Scope::Global)?;
+        document.push_str(text);
+        publish(path, &document, true)?;
     }
     Ok(notes)
 }
@@ -252,7 +326,7 @@ pub fn list(dir: &Path, global_scope: bool) -> Result<Vec<Note>> {
         if !file.try_exists()? && !file.is_symlink() {
             return Ok(notes);
         }
-        return global(&file);
+        return global(&file, None);
     }
     if !dir.try_exists()? {
         return Ok(notes);
@@ -269,12 +343,7 @@ pub fn list(dir: &Path, global_scope: bool) -> Result<Vec<Note>> {
         if let Some(id) = name.strip_suffix(".md") {
             policy::slug(id)?;
             ensure!(notes.len() < 256, "too many notes");
-            let (raw, version) = source(&entry.path(), MAX_NOTE)?;
-            notes.push(Note {
-                slug: id.to_owned(),
-                body: normalize(&raw, false)?,
-                version,
-            });
+            notes.push(topic(&entry.path(), id, false)?);
         }
     }
     notes.sort_by(|a, b| a.slug.cmp(&b.slug));
@@ -282,7 +351,7 @@ pub fn list(dir: &Path, global_scope: bool) -> Result<Vec<Note>> {
 }
 
 /// Write inside the target directory and publish only complete UTF-8 files.
-fn publish(path: &Path, body: &str, replace: bool) -> Result<()> {
+pub fn publish(path: &Path, body: &str, replace: bool) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("missing directory")?)?;
     tmp.write_all(body.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -315,14 +384,30 @@ pub fn edit(
         current == version,
         "conflict: read the current note before updating"
     );
-    let mut next: BTreeMap<_, _> = old
-        .iter()
-        .filter(|n| n.slug != id)
-        .map(|n| (n.slug.clone(), n.body.clone()))
-        .collect();
-    if let Some(text) = body {
-        next.insert(id.to_owned(), text);
+    let mut next = old.clone();
+    if let Some(body) = body {
+        if let Some(note) = next.iter_mut().find(|n| n.slug == id) {
+            if note.body != body {
+                note.body = body;
+                note.metadata.edited();
+            }
+        } else {
+            next.push(Note {
+                slug: id.to_owned(),
+                body,
+                version: String::new(),
+                metadata: Metadata::default(),
+            });
+        }
+    } else {
+        next.retain(|n| n.slug != id);
     }
+    for note in &mut next {
+        if global || note.slug == id {
+            note.metadata.identify();
+        }
+    }
+    next.sort_by(|a, b| a.slug.cmp(&b.slug));
     persist(&dir, global, &old, &next, false)
 }
 
@@ -331,23 +416,34 @@ pub fn import(root: &Path, space: &str, notes: Vec<Note>, dry_run: bool) -> Resu
     let global = space == "global";
     let dir = directory(root, space, !dry_run)?;
     let old = list(&dir, global)?;
-    let mut next: BTreeMap<_, _> = old
-        .iter()
-        .map(|n| (n.slug.clone(), n.body.clone()))
-        .collect();
+    let mut next = old.clone();
     let mut seen = std::collections::BTreeSet::new();
-    for note in notes {
+    for mut note in notes {
         policy::slug(&note.slug)?;
-        let body = normalize(&note.body, global)?;
+        note.body = normalize(&note.body, global)?;
         ensure!(seen.insert(note.slug.clone()), "duplicate slug");
-        if let Some(existing) = next.get(&note.slug) {
-            ensure!(existing == &body, "conflicting note: {}", note.slug);
+        if let Some(existing) = old.iter().find(|n| n.slug == note.slug) {
+            ensure!(
+                existing.body == note.body,
+                "conflicting note: {}",
+                note.slug
+            );
         } else {
-            next.insert(note.slug, body);
+            next.push(note);
         }
     }
+    next.sort_by(|a, b| a.slug.cmp(&b.slug));
     let count = next.len() - old.len();
     if count > 0 {
+        let mut ids = std::collections::BTreeSet::new();
+        for note in &mut next {
+            if global || !old.iter().any(|n| n.slug == note.slug) {
+                note.metadata.identify();
+            }
+            if let Some(id) = note.metadata.id {
+                ensure!(ids.insert(id), "duplicate note UUID");
+            }
+        }
         persist(&dir, global, &old, &next, dry_run)?;
     }
     Ok(count)
@@ -358,7 +454,7 @@ fn persist(
     dir: &Path,
     global_scope: bool,
     old: &[Note],
-    next: &BTreeMap<String, String>,
+    next: &[Note],
     dry_run: bool,
 ) -> Result<()> {
     let manifest = dir.join(INDEX);
@@ -369,12 +465,14 @@ fn persist(
     if global_scope {
         let text = next
             .iter()
-            .map(|(id, body)| format!("## {id}\n{body}\n"))
+            .map(|n| format!("## {}\n{}\n", n.slug, n.body))
             .collect::<Vec<_>>()
             .join("\n");
         ensure!(text.len() <= 4096, "global notebook full");
         if !dry_run {
-            publish(&manifest, &text, true)?;
+            let mut document = markdown::index(next, Scope::Global)?;
+            document.push_str(&text);
+            publish(&manifest, &document, true)?;
         }
         return Ok(());
     }
@@ -382,20 +480,20 @@ fn persist(
     if dry_run {
         return Ok(());
     }
-    let mut index = String::new();
-    for (id, body) in next {
-        let previous = old.iter().find(|n| n.slug == *id);
-        if !previous.is_some_and(|n| n.body == *body) {
+    let index = markdown::index(next, Scope::Project)?;
+    for note in next {
+        let previous = old.iter().find(|n| n.slug == note.slug);
+        if !previous.is_some_and(|n| n.body == note.body && n.metadata == note.metadata) {
+            let text = markdown::topic(note, Scope::Project, &format!("{}\n", note.body))?;
             publish(
-                &dir.join(format!("{id}.md")),
-                &format!("{body}\n"),
+                &dir.join(format!("{}.md", note.slug)),
+                &text,
                 previous.is_some(),
             )?;
         }
-        index.push_str(&format!("{id}: {}\n", summary(body)));
     }
     for note in old {
-        if !next.contains_key(&note.slug) {
+        if !next.iter().any(|n| n.slug == note.slug) {
             fs::remove_file(dir.join(format!("{}.md", note.slug)))?;
         }
     }
