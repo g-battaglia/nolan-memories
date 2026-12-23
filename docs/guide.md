@@ -27,6 +27,14 @@ global = false  # Or project = false, or enabled = false for both
 
 Nolan also honors Pi's `.pi/settings.json` memory opt-outs. Turning a scope off cannot retract earlier context or sandbox processes with your OS permissions.
 
+## What the agent sees
+
+Nolan sends at most 1,024 UTF-8 bytes: up to three global preferences and four project decisions, newest content first. The prefix contains only IDs and first lines. `+N` counts additional notes in that scope. Search still covers all bodies. Empty notebooks add no prefix. Usage counters never promote a note.
+
+Keep one decision and its reason per note. Start with a standalone line of at most 120 characters. Longer lines get a reminder on agent saves, not a rejected or rewritten note. Update the existing ID when a decision changes. Skip logs, one-off permissions and work belonging to another repository.
+
+After switching clients, close sessions still using the old store. Restart MCP and reload Pi when idle. Compare `nolan list --scope project --json` with the expected IDs and versions of each decision. Investigate missing or conflicting notes before importing; a successful write in an old session may have targeted its previous store.
+
 ## Read and edit
 
 ```sh

@@ -1,6 +1,6 @@
 //! The agent boundary has two operations. Trust and configuration stay with the user.
 use crate::policy::{self, Scope};
-use crate::store;
+use crate::{snapshot, store};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,6 +87,10 @@ pub fn call(
                 ("remove", None) if request.version.is_some() => None,
                 _ => bail!("save requires text; remove requires a version and no text"),
             };
+            let long_title = body
+                .as_deref()
+                .and_then(|text| text.lines().next())
+                .is_some_and(|line| line.chars().count() > snapshot::SUMMARY_CHARS);
             store::edit(
                 dir,
                 root,
@@ -96,7 +100,9 @@ pub fn call(
                 request.version.as_deref(),
                 body,
             )?;
-            Ok(if request.action == "save" {
+            Ok(if long_title {
+                "Saved. For future notes keep the first line within 120 characters."
+            } else if request.action == "save" {
                 "Saved."
             } else {
                 "Removed."
@@ -124,12 +130,9 @@ pub fn hook(dir: &Path, root: &Path) -> Result<()> {
                 );
             }
             let mut access = policy::access(dir)?;
-            let text = store::context(root, &mut access)?;
-            if !access.modes.is_empty() {
-                println!(
-                    "Nolan Memories: {}. Use memory_read for recall. Save durable decisions and preferences with memory_write only when writable. Never bypass disabled scopes.\n{text}",
-                    json!(access.modes)
-                );
+            let text = snapshot::context(root, &mut access)?;
+            if !text.is_empty() {
+                println!("{text}");
             }
         }
         Some("PreToolUse") => {

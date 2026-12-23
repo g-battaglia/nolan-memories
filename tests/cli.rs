@@ -564,6 +564,119 @@ fn reject_unsafe_files_and_oversized_notes() {
     assert!(!env.run("list --scope project", "").status.success());
 }
 
+/// A single snapshot is shared by the CLI and hooks, with summaries only in both scopes.
+#[test]
+fn compact_snapshot_is_stable_and_searchable() {
+    let env = Sandbox::ready();
+    let event = r#"{"hook_event_name":"SessionStart"}"#;
+    assert!(env.ok("hook", event).is_empty());
+    for i in 0..5 {
+        env.ok(
+            &format!("save global-{i} --scope global"),
+            &format!("Preference {i}\nGlobal details"),
+        );
+        env.ok(
+            &format!("save project-{i}"),
+            &format!("Decision {i}\nProject details-{i}"),
+        );
+    }
+    let snapshot = env.ok("context", "");
+    assert_eq!(snapshot, env.ok("hook", event));
+    let json: Value = serde_json::from_str(&env.ok("context --json", "")).unwrap();
+    assert_eq!(json["context"], snapshot.trim_end());
+    assert!(snapshot.len() <= 1024);
+    assert_eq!(snapshot.matches("Preference").count(), 3);
+    assert_eq!(snapshot.matches("Decision").count(), 4);
+    assert!(snapshot.contains("+2\nProject") && snapshot.contains("+1\nSearch"));
+    assert!(snapshot.contains("Decision 4\nproject-3: Decision 3"));
+    assert!(!snapshot.contains("details") && !snapshot.contains("project-0"));
+    assert_eq!(snapshot.matches("memory_read").count(), 1);
+    assert_eq!(env.ok("search details-0", ""), "project-0: Decision 0\n");
+    let token = env.version("project-0");
+    assert_eq!(
+        env.ok("context", ""),
+        snapshot,
+        "usage is not a content edit"
+    );
+    env.ok(
+        &format!("save project-0 --if-version {token}"),
+        "Correction\nFull rationale",
+    );
+    let next = env.ok("context", "");
+    assert!(next.contains("project-0: Correction\nproject-4:"));
+    assert!(!next.contains("project-1:") && !next.contains("Full rationale"));
+    env.ok("off global", "");
+    assert!(!env.ok("context", "").contains("Global"));
+}
+
+/// Even four-byte characters, long slugs and unbroken words cannot overflow the prefix.
+#[test]
+fn snapshot_unicode_and_write_advice() {
+    let env = Sandbox::ready();
+    let ctx: Value = serde_json::from_str(&env.ok("context --json", "")).unwrap();
+    let cmd = format!(
+        "tool memory_write --binding {}",
+        ctx["binding"].as_str().unwrap()
+    );
+    let title = format!("Keep this thought {}", "🪐".repeat(130));
+    let body = format!("{title}\nUnabridged details");
+    let input = json!({"scope":"project","id":"topic","action":"save","text":body});
+    assert!(
+        env.ok(&cmd, &input.to_string())
+            .starts_with("Saved. For future notes")
+    );
+    let before: Value = serde_json::from_str(&env.ok("read topic --json", "")).unwrap();
+    assert_eq!(before["body"], body);
+    assert!(env.ok("context", "").contains("topic: Keep this thought…"));
+    let update = json!({"scope":"project","id":"topic","action":"save","text":"é".repeat(120),"version":before["version"]});
+    assert_eq!(env.ok(&cmd, &update.to_string()), "Saved.\n");
+    let after: Value = serde_json::from_str(&env.ok("read topic --json", "")).unwrap();
+    assert_eq!(before["metadata"]["id"], after["metadata"]["id"]);
+    assert_ne!(before["version"], after["version"]);
+    for scope in ["global", "project"] {
+        for i in 0..5 {
+            let id = format!("{}{i}", "a".repeat(63));
+            env.ok(
+                &format!("save {id} --scope {scope}"),
+                &"🪐".repeat(if i == 4 { 121 } else { 120 }),
+            );
+        }
+    }
+    let snapshot = env.ok("hook", r#"{"hook_event_name":"SessionStart"}"#);
+    assert!(snapshot.len() <= 1024);
+    assert!(snapshot.contains("Global [read-write]") && snapshot.contains("Project [read-write]"));
+    assert_eq!(
+        snapshot.matches(&format!("{}4\n", "a".repeat(63))).count(),
+        2
+    );
+    assert!(!snapshot.contains('�'));
+}
+
+/// Legacy notes tie by slug, and an exact ID beyond fifty body matches still wins.
+#[test]
+fn search_ranks_the_whole_notebook_before_limiting() {
+    let env = Sandbox::ready();
+    env.ok("init", "");
+    let dir = env.0.path().join(".nolan-memories/projects/manual/sample");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..60 {
+        fs::write(dir.join(format!("a{i:02}.md")), "Summary\nNeedle in body").unwrap();
+    }
+    fs::write(dir.join("needle.md"), "Exact ID").unwrap();
+    fs::write(dir.join("z.md"), "Title NEEDLE").unwrap();
+    let snapshot = env.ok("context", "");
+    assert!(snapshot.contains("a00: Summary\na01: Summary"));
+    assert!(snapshot.contains("+58\n") && !snapshot.contains("needle:"));
+    let result = env.ok("search NeEdLe", "");
+    assert!(result.starts_with("needle: Exact ID\nz: Title NEEDLE\n"));
+    assert_eq!(result.lines().count(), 50);
+    assert_eq!(env.ok("context", ""), snapshot);
+    assert_eq!(
+        fs::read_to_string(dir.join("needle.md")).unwrap(),
+        "Exact ID"
+    );
+}
+
 /// Every adapter must agree on the package, version and executable shipped by Cargo.
 #[test]
 fn plugin_contract() {
@@ -654,17 +767,27 @@ fn mcp_session() {
         assert_eq!(response["id"], "test");
         response
     };
-    assert_eq!(
-        request("initialize", json!({"protocolVersion":"2025-06-18"}))["result"]["protocolVersion"],
-        "2025-06-18"
-    );
-    assert_eq!(
-        request("tools/list", json!({}))["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let init = request("initialize", json!({"protocolVersion":"2025-06-18"}));
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let catalogue = request("tools/list", json!({}));
+    let tools = catalogue["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    let guide = init["result"]["instructions"].as_str().unwrap();
+    let descriptions: String = tools
+        .iter()
+        .map(|t| t["description"].as_str().unwrap())
+        .collect();
+    assert!(descriptions.contains("this project only") && descriptions.contains("update matches"));
+    for host in ["chatgpt", "claude"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("plugins/{host}/skills/nolan-memories/SKILL.md"));
+        let skill = fs::read_to_string(path).unwrap();
+        let hint = skill
+            .lines()
+            .find(|line| line.starts_with("description:"))
+            .unwrap();
+        assert!(guide.len() + descriptions.len() + hint.len() <= 700);
+    }
     let mut call =
         |name: &str, args: Value| request("tools/call", json!({"name":name,"arguments":args}));
     let save = json!({"scope":"project","id":"one","action":"save","text":"Synthetic"});

@@ -4,6 +4,7 @@ mod markdown;
 mod mcp;
 mod migrate;
 mod policy;
+mod snapshot;
 mod store;
 mod tools;
 mod transfer;
@@ -258,7 +259,7 @@ fn run(cli: Cli, home: &Path, dir: &Path) -> Result<()> {
         }
         Context => {
             let mut access = policy::access(dir)?;
-            let text = store::context(&root, &mut access)?;
+            let text = snapshot::context(&root, &mut access)?;
             if cli.json {
                 let config = policy::config(dir)?;
                 println!(

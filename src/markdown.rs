@@ -92,6 +92,11 @@ impl Metadata {
         self.read_count = self.read_count.saturating_add(1);
     }
 
+    /// Rank managed notes by their content date, not the time a reader touched the file.
+    pub fn content_time(&self) -> Option<Timestamp> {
+        self.id.map(|_| self.updated_at)
+    }
+
     /// Only content events belong to the optimistic concurrency token.
     pub fn revision(&self) -> (Option<Timestamp>, Timestamp, u64) {
         (self.created_at, self.updated_at, self.update_count)

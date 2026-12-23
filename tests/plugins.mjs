@@ -27,6 +27,15 @@ function project(t) {
 const topic = { scope: 'project', id: 'release' };
 const save = { ...topic, action: 'save', text: 'Keep $(example) literal.\nA private detail.' };
 
+// Count only prose supplied by Nolan, not the host's schema encoding.
+function checkPrompt(tools) {
+  const prose = Object.values(tools).flatMap(tool => [tool.description, ...(tool.promptGuidelines ?? [])]).join('\n');
+  assert.ok(Buffer.byteLength(prose) <= 700);
+  for (const rule of ['this project only', 'recurring personal preference', 'update matches', '≤120', 'permissions', 'reread on conflict']) {
+    assert.ok(prose.includes(rule), rule);
+  }
+}
+
 // Both native adapters must preserve the CLI's optimistic concurrency guarantees.
 async function exercise(read, write) {
   await write(save);
@@ -69,15 +78,27 @@ test('Pi: tool lifecycle, transient prefix, plan/review, menu and live revocatio
   await events.session_start({}, ctx);
   assert.equal(status, 'Mem G:ON P:ON');
   assert.deepEqual(active, ['read', 'memory_read', 'memory_write']);
+  checkPrompt(tools);
+  const original = { messages: [{ role: 'system' }, { role: 'user' }] };
+  assert.deepEqual(await events.context_with_system(original, ctx), original);
   await exercise(read, write);
   await write(save);
-  await events.session_start({}, ctx);
-  const original = { messages: [{ role: 'system' }, { role: 'user' }] };
   const projected = await events.context_with_system(original, ctx);
   assert.equal(original.messages.length, 2);
   assert.equal(projected.messages[1].display, false);
   assert.match(projected.messages[1].content, /release/);
-  assert.equal((await events.context_with_system(projected, ctx)).messages.length, 3);
+  assert.equal(projected.messages[1].content, JSON.parse(cli('context', '--json')).context);
+  assert.ok(Buffer.byteLength(projected.messages[1].content) <= 1024);
+  assert.deepEqual(await events.context_with_system(projected, ctx), projected);
+  // An external client edits a second note without changing the permission switches.
+  const other = { scope: 'project', id: 'outside', action: 'save', text: 'External correction' };
+  const { binding } = JSON.parse(cli('context', '--json'));
+  execFileSync('nolan', ['tool', 'memory_write', '--binding', binding], { cwd: home, input: JSON.stringify(other) });
+  await events.before_agent_start({}, ctx);
+  const fresh = await events.context_with_system(projected, ctx);
+  assert.equal(fresh.messages.length, 3);
+  assert.match(fresh.messages[1].content, /External correction/);
+  assert.equal(fresh.messages[1].content, JSON.parse(cli('context', '--json')).context);
   restrict({ source: 'plan', active: false, mode: 'full' });
   restrict({ source: 'review', active: true });
   restrict({ source: 'plan', active: false });
@@ -116,7 +137,9 @@ test('Pi: tool lifecycle, transient prefix, plan/review, menu and live revocatio
   ctx.ui.notify = message => notices.push(message);
   await commands.memory.handler('', ctx);
   assert.deepEqual(notices, [save.text]);
-  assert.equal(JSON.parse(cli('list', '--scope', 'project', '--json'))[0].metadata.read_count, 1, 'browsing opens the selected note once');
+  const inventory = JSON.parse(cli('list', '--scope', 'project', '--json'));
+  assert.equal(inventory.find(n => n.slug === topic.id).metadata.read_count, 1, 'browsing opens the selected note once');
+  assert.equal(inventory.find(n => n.slug === other.id).metadata.read_count, 0, 'refreshing the prefix is not a recall');
   assert.deepEqual(screens[0], ['Disable global', 'Disable project', 'Browse global', 'Browse project']);
   menu.push('Disable project');
   await commands.memory.handler('', ctx);
@@ -140,17 +163,21 @@ test('OpenCode: main session only, native tools, Build permissions and revocatio
   const session = { id: 'main', directory: home };
   const plugin = await NolanMemories({ directory: home, client: { session: { get: async () => ({ data: session }) } } });
   const ctx = { sessionID: session.id, directory: home, agent: 'build', ask: async req => assert.equal(req.permission, 'memory_write') };
+  checkPrompt(plugin.tool);
+  const system = [];
   const projectContext = async () => {
-    const system = [];
     await plugin['experimental.chat.system.transform'](ctx, { system });
     return system.join('');
   };
   const read = args => plugin.tool.memory_read.execute(args, ctx);
   const write = args => plugin.tool.memory_write.execute(args, ctx);
-  assert.match(await projectContext(), /read-write/);
+  assert.equal(await projectContext(), '', 'empty notebook keeps its tools without a prefix');
   await exercise(read, write);
   await write(save);
   assert.match(await projectContext(), /release/);
+  assert.equal(await projectContext(), JSON.parse(cli('context', '--json')).context);
+  assert.equal(system.length, 1);
+  assert.ok(Buffer.byteLength(system[0]) <= 1024);
   ctx.agent = 'plan';
   await assert.rejects(write({ ...save, id: 'blocked' }));
   assert.equal(JSON.parse(await read(topic)).metadata.read_count, 0, 'plan cannot update usage');
