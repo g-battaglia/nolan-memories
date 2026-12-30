@@ -4,5 +4,5 @@
   "private": true,
   "type": "module",
   "keywords": ["pi-package"],
-  "pi": { "extensions": ["./index.ts"], "prompts": ["./recall.md"] }
+  "pi": { "extensions": ["./index.ts"] }
 }
