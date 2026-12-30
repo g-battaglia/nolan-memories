@@ -21,7 +21,6 @@
 !/plugins/*/skills/nolan-memories/SKILL.md
 !/plugins/pi/package.json
 !/plugins/pi/index.ts
-!/plugins/pi/recall.md
 !/plugins/opencode/nolan.js
 !/src/
 !/tests/

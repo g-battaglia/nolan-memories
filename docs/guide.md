@@ -6,7 +6,7 @@ Install the [CLI](../README.md#get-started) on a trusted `PATH`. The plugins are
 
 | Client | Setup |
 | --- | --- |
-| [Pi](../plugins/pi) | `pi -e /absolute/path/to/nolan-memories/plugins/pi`. Use `/memory` for the switches and `/recall <topic>` to search. Skip this if you already use `pi-memory`. |
+| [Pi](../plugins/pi) | `pi -e /absolute/path/to/nolan-memories/plugins/pi`. Use `/memory` to browse notes and toggle scopes. Skip this if you already use `pi-memory`. |
 | [Codex CLI / local Codex in ChatGPT Desktop](../plugins/chatgpt) | From the checkout, run `codex plugin marketplace add ./plugins/chatgpt` then `codex plugin add nolan-memories@nolan-memories`. Review and enable the hooks. |
 | [Claude Code](../plugins/claude) | `claude --plugin-dir /absolute/path/to/nolan-memories/plugins/claude`. Review the hooks and MCP server. |
 | [Muse Code](../plugins/claude) | From the checkout, run `muse plugins install ./plugins/claude` then `muse plugins inspect nolan-memories` before approving capabilities. |
