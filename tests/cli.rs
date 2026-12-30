@@ -697,13 +697,9 @@ fn plugin_contract() {
         assert_eq!(manifest["name"], plugin["name"]);
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
         if host == "pi" {
-            for key in ["extensions", "prompts"] {
-                assert!(
-                    folder
-                        .join(manifest["pi"][key][0].as_str().unwrap())
-                        .is_file()
-                );
-            }
+            // Pi ships the adapter alone, without a separate prompt template.
+            assert_eq!(manifest["pi"], json!({"extensions": ["./index.ts"]}));
+            assert!(folder.join("index.ts").is_file());
             continue;
         }
         let skill = fs::read_to_string(folder.join("skills/nolan-memories/SKILL.md")).unwrap();
